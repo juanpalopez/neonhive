@@ -134,21 +134,27 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.panes.term = (area.width, area.height);
     app.panes.side_shown = area.width >= SIDE_MIN_TERM_W;
     let mut log_h = stream_height(app.panes.stream_h, area.height);
-    // Captions sit between the stream and the footer. Their two rows come
-    // from the graph while it keeps BODY_MIN_H rows, then from the stream
-    // while it keeps STREAM_MIN_H.
-    let cap_h = if app.captions {
-        let spare = area.height.saturating_sub(2 + log_h + BODY_MIN_H);
-        let take = 2.min(spare + log_h.saturating_sub(STREAM_MIN_H));
+    // Captions (two rows) and the timeline (one row) sit between the stream
+    // and the footer. Their rows come from the graph while it keeps
+    // BODY_MIN_H rows, then from the stream while it keeps STREAM_MIN_H.
+    // Captions are served first, so on the smallest terminal that shows
+    // both there may be no row left for the timeline.
+    let mut taken = 0;
+    let mut claim = |want: u16| {
+        let spare = area.height.saturating_sub(2 + log_h + taken + BODY_MIN_H);
+        let take = want.min(spare + log_h.saturating_sub(STREAM_MIN_H));
         log_h -= take.saturating_sub(spare);
+        taken += take;
         take
-    } else {
-        0
     };
-    let [header, body, log, cap, footer] = Layout::vertical([
+    let cap_h = if app.captions { claim(2) } else { 0 };
+    // Only where the position can be moved: a replay, or the demo.
+    let time_h = if app.can_step() { claim(1) } else { 0 };
+    let [header, body, log, timeline, cap, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(log_h),
+        Constraint::Length(time_h),
         Constraint::Length(cap_h),
         Constraint::Length(1),
     ])
@@ -179,11 +185,56 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         draw_log(buf, log, app);
     }
+    draw_timeline(buf, timeline, app);
     draw_caption(buf, cap, app);
     draw_footer(buf, footer, app);
     if app.help {
         draw_help(buf, area);
     }
+}
+
+/// Marks the replay position on the timeline.
+const TIMELINE_HEAD: char = '┃';
+
+/// The timeline: time since the session started, one column per equal slice
+/// of the session with a bar for how many events fall in it, and the session
+/// length. Columns before the position are bright, the position is
+/// `TIMELINE_HEAD`, the rest is dim.
+fn draw_timeline(buf: &mut Buffer, area: Rect, app: &mut App) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let (start, end) = app.span().unwrap_or((0, 0));
+    let at = app.position_ts();
+    let left = format!(" {} ", fmt_dur(at - start));
+    let right = format!(" {} ", fmt_dur(end - start));
+    let width = area.width as usize;
+    let cols = width.saturating_sub(left.chars().count() + right.chars().count());
+    let head = app.timeline_col(at, cols);
+    let head_color = if app.mode == Mode::Live {
+        fx::GREEN
+    } else {
+        fx::YELLOW
+    };
+    let counts = app.density(cols);
+    let max = counts.iter().copied().max().unwrap_or(0).max(1);
+    let mut spans = vec![Span::styled(left, bold(fx::TEXT))];
+    for (i, &n) in counts.iter().enumerate() {
+        // An empty slice keeps the lowest bar, so the track has no holes;
+        // the square root keeps one burst from flattening the rest.
+        let level = match n {
+            0 => 0,
+            n => 1 + (f64::from(n) / f64::from(max)).sqrt().mul_add(6.0, 0.5) as usize,
+        };
+        let (ch, style) = match i.cmp(&head) {
+            std::cmp::Ordering::Less => (BARS[level.min(7)], fg(fx::CYAN)),
+            std::cmp::Ordering::Equal => (TIMELINE_HEAD, bold(head_color)),
+            std::cmp::Ordering::Greater => (BARS[level.min(7)], fg(fx::DIM)),
+        };
+        spans.push(Span::styled(ch.to_string(), style));
+    }
+    spans.push(Span::styled(right, fg(fx::DIM)));
+    Line::from(spans).render(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
 /// The caption for the most recent event: what happened, then what it means.
@@ -259,8 +310,13 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
         line.render(area, buf);
         return;
     }
-    // The step keys do nothing in a live session, so they are not offered.
-    let step = if app.can_step() { ". , step  " } else { "" };
+    // The step and jump keys do nothing in a live session, so they are not
+    // offered.
+    let step = if app.can_step() {
+        ". , step  { } jump  "
+    } else {
+        ""
+    };
     let keys = format!(" ? help  tab focus  z full  ↑↓ select/scroll  / search  [ ] < > resize  f follow  c cost  space pause  {step}e captions  +/- speed  r replay  l live  esc back  q quit");
     let mut spans = Vec::new();
     if !p.query.is_empty() {
@@ -1214,7 +1270,7 @@ fn split_chars(s: &str, n: usize) -> (&str, &str) {
     s.split_at(cut)
 }
 
-const HELP: [&str; 34] = [
+const HELP: [&str; 36] = [
     "tab / S-tab  focus next / previous panel",
     "z            full size focused panel, again",
     "             or esc to restore",
@@ -1237,6 +1293,8 @@ const HELP: [&str; 34] = [
     "space        pause or resume replay or demo",
     ". ,          paused: step to next / previous",
     "             event (pauses a playing replay)",
+    "{ }          replay or demo: jump back /",
+    "             forward 1/20 of the session",
     "e            captions: explain each event",
     "+ / -        replay speed",
     "r            replay session from start",
@@ -1336,10 +1394,119 @@ mod tests {
         app.help = true;
         app.captions = true;
         for w in (1..220).step_by(7) {
+            // Every other width with the timeline (drawn when pausable).
+            app.pausable = w % 2 == 0;
             for h in (1..70).step_by(3) {
                 frame(&mut app, w, h);
                 app.tick(1.0 / 30.0);
                 app.cost_view = !app.cost_view;
+            }
+        }
+    }
+
+    /// A replay of the demo with `secs` seconds of script loaded.
+    fn replay_app(secs: usize) -> App {
+        let mut app = App::new(Box::new(DemoSource::new(3)), Mode::Replay, "demo", "demo");
+        app.paused = true;
+        for _ in 0..secs * 30 {
+            app.tick(1.0 / 30.0);
+        }
+        app
+    }
+
+    /// Column of the timeline head in a frame `h` rows tall without
+    /// captions: the timeline is the row above the footer.
+    fn head_col(text: &str, h: u16) -> Option<usize> {
+        let row = text.lines().nth(h as usize - 2)?;
+        row.chars().position(|c| c == TIMELINE_HEAD)
+    }
+
+    #[test]
+    fn timeline_never_panics_at_any_size_or_position() {
+        let mut empty = App::new(Box::new(NoEvents), Mode::Replay, "none", "none");
+        let mut one = App::new(Box::new(NoEvents), Mode::Replay, "one", "one");
+        one.pausable = true;
+        let mut replay = replay_app(30);
+        for (k, w) in (1..220).step_by(7).enumerate() {
+            // Start, end, and jumps and steps in between.
+            match k % 5 {
+                0 => replay.seek(0),
+                1 => replay.seek(usize::MAX),
+                2 => replay.jump(-1),
+                3 => replay.step_back(),
+                _ => replay.jump(1),
+            };
+            replay.captions = k % 2 == 0;
+            replay.help = k % 3 == 0;
+            replay.panes.maximised = k % 4 == 0;
+            for h in (1..70).step_by(3) {
+                frame(&mut empty, w, h);
+                frame(&mut one, w, h);
+                frame(&mut replay, w, h);
+                for app in [&mut empty, &mut one, &mut replay] {
+                    app.tick(1.0 / 30.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_shows_in_a_replay_and_its_head_follows_a_seek() {
+        for (w, h) in [(140, 40), (80, 24), (60, 16), (200, 60)] {
+            let mut app = replay_app(30);
+            frame(&mut app, w, h);
+            let start = frame(&mut app, w, h);
+            assert_eq!(head_col(&start, h), Some(7), "{w}x{h}:\n{start}");
+            assert!(start.contains("NEURAL TOPOLOGY") && start.contains("EVENT STREAM"));
+            let rows: Vec<&str> = start.lines().collect();
+            assert!(rows[h as usize - 2].starts_with(" 00:00 "), "{start}");
+
+            app.seek(usize::MAX);
+            let end = frame(&mut app, w, h);
+            let at_end = head_col(&end, h).expect("head at the end");
+            assert!(at_end > w as usize - 10, "{w}x{h}:\n{end}");
+
+            for _ in 0..8 {
+                app.jump(-1);
+            }
+            let mid = frame(&mut app, w, h);
+            let at_mid = head_col(&mid, h).expect("head in the middle");
+            assert!(at_mid > 7 && at_mid < at_end, "{w}x{h}:\n{mid}");
+        }
+        // A live session cannot seek, so it has no timeline.
+        let mut live = busy_app();
+        frame(&mut live, 140, 40);
+        assert_eq!(head_col(&frame(&mut live, 140, 40), 40), None);
+    }
+
+    /// Frames for review: `cargo test timeline_frames -- --nocapture` prints
+    /// a replay at its start, after a seek into the middle and at its end.
+    #[test]
+    fn timeline_frames() {
+        for (w, h) in [(140, 40), (60, 16), (200, 60)] {
+            let mut app = replay_app(40);
+            frame(&mut app, w, h);
+            let mut shots = Vec::new();
+            for (name, jumps) in [("start", 0), ("after 12 jumps forward", 12)] {
+                for _ in 0..jumps {
+                    app.jump(1);
+                }
+                for _ in 0..60 {
+                    app.tick(1.0 / 30.0);
+                }
+                shots.push((name, frame(&mut app, w, h)));
+            }
+            for _ in 0..5 {
+                app.jump(-1);
+            }
+            app.captions = true;
+            for _ in 0..60 {
+                app.tick(1.0 / 30.0);
+            }
+            shots.push(("then 5 jumps back, captions on", frame(&mut app, w, h)));
+            for (name, f) in shots {
+                assert!(f.contains(TIMELINE_HEAD) || h < 17, "{name}:\n{f}");
+                println!("--- {w}x{h} {name}\n{f}");
             }
         }
     }

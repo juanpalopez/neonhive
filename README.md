@@ -109,6 +109,16 @@ start up to that point, which takes a few milliseconds even on a session of more
 than ten thousand events. A live session cannot be stepped; the demo pauses into a
 replay, and `l` makes it live again.
 
+A replay and the demo show a **timeline** above the footer: the time since the
+session started, a bar for how busy each slice of the session was, a `┃` at the
+current position, and the session length. `}` jumps forwards and `{` backwards by
+one twentieth of the session, and the graph, inspector and event stream show the
+session as it was at that moment. A jump never stops in a stretch where nothing
+happened: it always reaches the next event, or goes back before the last one. A
+playing replay keeps playing from where it lands. Jumping forwards applies the
+events in between; jumping backwards rebuilds the session from its start like a
+step back does.
+
 Press `e`, or start with `--captions`, for a caption above the footer that explains
 the most recent event in plain words, for example "main spawned a subagent explorer
 to work on: Map auth module call graph", with a second line on what that means. A
@@ -289,6 +299,7 @@ the table readable.
 | `c` | Switch the roster between agents and cost by agent type |
 | `space` | Pause or resume a replay; pauses the demo into a replay |
 | `.` `,` | Step to the next or previous event (pauses first); not in a live session |
+| `{` `}` | Jump backwards or forwards by one twentieth of the session; not in a live session |
 | `e` | Captions: explain the most recent event in plain words |
 | `+` `-` | Replay speed |
 | `r` | Replay the session from its start |
@@ -415,7 +426,7 @@ Planned work is tracked as issues on the [roadmap board](https://github.com/user
 
 - Adapters for more agent tools (Codex CLI is done; Gemini CLI and OpenCode are open)
 - Timeline view: which agents ran in parallel and where the time went
-- Timeline scrubbing and jump-to-error in replays
+- Jump-to-error in replays
 - Compare two sessions
 - Audit trail: commands run and files touched, per agent
 - Zoom and pan for very wide swarms

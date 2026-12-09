@@ -533,6 +533,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
         KeyCode::Char(',') => {
             app.step_back();
         }
+        KeyCode::Char('{') => {
+            app.jump(-1);
+        }
+        KeyCode::Char('}') => {
+            app.jump(1);
+        }
         KeyCode::Char('e') => app.captions = !app.captions,
         KeyCode::Char('+' | '=') => {
             app.speed_idx = (app.speed_idx + 1).min(SPEEDS.len() - 1);
@@ -1037,6 +1043,37 @@ mod tests {
         typed(&mut app, ".,e");
         assert_eq!(app.panes.query, ".,e");
         assert!(app.captions);
+    }
+
+    #[test]
+    fn brace_keys_jump_through_a_replay() {
+        let mut app = App::new(
+            Box::new(demo::DemoSource::new(3)),
+            Mode::Replay,
+            "demo",
+            "demo",
+        );
+        for _ in 0..300 {
+            app.tick(1.0 / 30.0);
+        }
+        let at = app.applied().len();
+        assert!(at > 0);
+        press(&mut app, KeyCode::Char('{'));
+        let back = app.applied().len();
+        assert!(back < at);
+        assert!(!app.paused, "a jump does not pause");
+        press(&mut app, KeyCode::Char('}'));
+        assert!(app.applied().len() > back);
+        // The resize keys next to them are untouched.
+        let h = app.panes.stream_h;
+        press(&mut app, KeyCode::Char(']'));
+        assert_ne!(app.panes.stream_h, h);
+        // While typing a search they are just characters.
+        let at = app.applied().len();
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "{}");
+        assert_eq!(app.panes.query, "{}");
+        assert_eq!(app.applied().len(), at);
     }
 
     #[test]
