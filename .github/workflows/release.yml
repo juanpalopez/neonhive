@@ -37,9 +37,11 @@ jobs:
     needs: verify
     uses: ./.github/workflows/ci.yml
 
+  # Waits for the builds: nothing is published from a commit that does not
+  # build for every target.
   github-release:
     name: github release
-    needs: ci
+    needs: [ci, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -66,9 +68,10 @@ jobs:
             gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
           fi
 
+  # Waits for the builds too: a crates.io version cannot be taken back.
   publish-crate:
     name: publish to crates.io
-    needs: ci
+    needs: [ci, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -83,5 +86,100 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: scripts/publish-crate.sh
 
-  # Prebuilt binaries are tracked in issue #6. Add a job here that needs: ci
-  # and uploads artifacts to the release with `gh release upload "$TAG"`.
+  # Prebuilt binaries, one archive per target. These jobs only build: they hold
+  # no write permission and hand the archive to "upload binaries" as a workflow
+  # artifact. The Linux targets are musl, so the binary is static and does not
+  # depend on the glibc version of the machine it runs on.
+  build:
+    name: build (${{ matrix.target }})
+    needs: ci
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-compiled on the arm64 runner; the smoke test runs under Rosetta.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      TAG: ${{ github.ref_name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      # The binary must start, report the tagged version and draw a frame.
+      - name: Smoke test
+        run: |
+          bin="target/$TARGET/release/neonhive"
+          [[ "$TARGET" == *windows* ]] && bin+=.exe
+          if [[ "$TARGET" == x86_64-apple-darwin && "$(uname -m)" == arm64 ]] && ! arch -x86_64 /usr/bin/true 2> /dev/null; then
+            echo "::notice title=Smoke test::Rosetta is not available on this runner; the x86_64 macOS binary was built but not run."
+            exit 0
+          fi
+          got="$("$bin" --version)"
+          echo "$got"
+          if [[ "$got" != "neonhive ${TAG#v}" ]]; then
+            echo "::error title=Smoke test::Expected 'neonhive ${TAG#v}', got '${got}'."
+            exit 1
+          fi
+          "$bin" --demo --snapshot 5 --size 100x30 > /dev/null
+      - name: Package
+        run: scripts/package-release.sh "$TARGET" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neonhive-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Attaches the archives and one SHA256SUMS file to the release. Waits for
+  # "github release", which creates the release these files are attached to.
+  upload-binaries:
+    name: upload binaries
+    needs: [build, github-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: neonhive-*
+          path: dist
+          merge-multiple: true
+      - name: Write checksums and upload
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          archives=(neonhive-*.tar.gz neonhive-*.zip)
+          if [[ "${#archives[@]}" -ne 5 ]]; then
+            echo "::error title=Binaries::Expected 5 archives for ${TAG}, found ${#archives[@]}: ${archives[*]}"
+            exit 1
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          # --clobber replaces files of the same name, so a re-run is safe.
+          gh release upload "$TAG" "${archives[@]}" SHA256SUMS --clobber

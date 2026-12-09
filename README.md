@@ -36,6 +36,8 @@ cargo install neonhive
 neonhive --demo
 ```
 
+No Rust toolchain? [Install](#install) has Homebrew and prebuilt binaries.
+
 ## Features
 
 ### See the agents
@@ -62,7 +64,50 @@ neonhive --demo
 
 ## Install
 
-neonhive needs a [Rust toolchain](https://rustup.rs) (1.87 or newer).
+### Homebrew (macOS and Linux)
+
+```sh
+brew install juanpalopez/tap/neonhive
+```
+
+### Prebuilt binaries
+
+Every [release](https://github.com/juanpalopez/neonhive/releases) after 0.1.0 carries
+a binary for each platform below, and a `SHA256SUMS` file. No Rust toolchain is needed.
+
+| Platform | Archive |
+| --- | --- |
+| macOS, Apple silicon | `neonhive-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `neonhive-x86_64-apple-darwin.tar.gz` |
+| Linux, x86_64 | `neonhive-x86_64-unknown-linux-musl.tar.gz` |
+| Linux, arm64 | `neonhive-aarch64-unknown-linux-musl.tar.gz` |
+| Windows, x86_64 | `neonhive-x86_64-pc-windows-msvc.zip` |
+
+The Linux binaries are statically linked, so they run on any distribution. To install
+the latest release, pick your archive and unpack the binary into a directory on your
+`PATH`:
+
+```sh
+archive=neonhive-x86_64-unknown-linux-musl
+curl -fsSL "https://github.com/juanpalopez/neonhive/releases/latest/download/$archive.tar.gz" | tar -xz
+sudo install "$archive/neonhive" /usr/local/bin/
+```
+
+To check a download first, fetch `SHA256SUMS` from the same release and compare:
+
+```sh
+base=https://github.com/juanpalopez/neonhive/releases/latest/download
+curl -fsSLO "$base/$archive.tar.gz" -O "$base/SHA256SUMS"
+grep "$archive.tar.gz" SHA256SUMS | shasum -a 256 --check    # or sha256sum --check
+```
+
+The binaries are not signed. An archive downloaded with a browser on macOS is
+quarantined; `curl` and Homebrew do not set that flag. On Windows, unpack the zip and
+run `neonhive.exe` from a terminal.
+
+### From source
+
+Building needs a [Rust toolchain](https://rustup.rs) (1.87 or newer).
 
 ```sh
 # from crates.io
