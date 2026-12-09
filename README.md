@@ -46,7 +46,7 @@ neonhive --demo
 - **Event stream.** A running log of spawns, tool calls, messages and results, coloured by agent. Scroll back through the last 10,000 lines; the stream pauses while you read and counts what arrived meanwhile. Press `/` to search it, `n` and `N` to move between matches, and `&` to show matching lines only.
 - **Panels your size.** `tab` moves focus between the graph, inspector, roster and stream. Resize the stream and the side column, or press `z` to show the focused panel full size; the full-size inspector shows the whole prompt and last output.
 - **Replay.** Open any past session and watch it again at 1x to 128x. Dead time is skipped, so a three-hour session takes minutes.
-- **Scales to big sessions.** Hundreds of subagents stay readable: active agents hold the screen, finished ones dissolve into an archive counter.
+- **Scales to big sessions.** Hundreds of subagents stay readable: active agents hold the screen, finished ones dissolve into an archive counter. Press `o` to zoom the graph out to one-line nodes for every agent, and pan with `w` `a` `s` `d` when they do not all fit.
 
 ### Understand what they did
 
@@ -282,6 +282,8 @@ the table readable.
 | `z` | Show the focused panel full size, or restore it |
 | `[` `]` | Shorter or taller event stream (starts at about a third of the terminal height) |
 | `<` `>` | Narrower or wider side column (inspector and roster) |
+| `o` `i` | Zoom the graph out to one-line nodes for every agent, or back in |
+| `w` `a` `s` `d` | Zoomed out: pan the graph up, left, down, right when the layout is larger than the panel |
 | `/` | Search the event stream: type, `enter` to keep, `esc` to drop |
 | `n` `N` | Older or newer match |
 | `&` | Show matching lines only, or all lines |
@@ -303,6 +305,18 @@ Scrolling the stream back pauses it: the title shows `PAUSED` and how many lines
 arrived since; `G` or scrolling down to the last line follows again. Panel sizes
 are kept within limits that leave every panel usable and adapt when the terminal is
 resized.
+
+Zoomed in, the graph shows as many agents as fit in the panel without covering each
+other, 16 subagents at most, and counts the rest as `+N archived`. Zoomed out
+(`o`, or start with `--zoom-out`) every agent gets a one-line node: type, the start
+of its label and a status glyph. When they need more room than the panel has, the
+panel shows a part of the layout, its title shows which ways it continues
+(`pan ←→↑↓`), and `w` `a` `s` `d` move the view a quarter of the panel at a time.
+The view follows the selected agent, so selecting an agent always brings its node on
+screen; panning by hand stops following, and holds until you select another agent.
+Zoomed out, the graph lays out at most 96 nodes; in a larger session the selected
+agent and flagged agents come first. The graph panel needs 8 rows inside its border,
+so in a terminal under about 21 rows press `z` to show it full size.
 
 ### Cost estimates
 

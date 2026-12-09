@@ -69,6 +69,23 @@ pub struct App {
     /// Agents not on the graph, and how many of them are flagged.
     pub hidden: usize,
     pub hidden_flagged: usize,
+    /// The graph is zoomed out: one-line nodes for up to [`ZOOM_NODES`]
+    /// agents, on a canvas that may be larger than the panel.
+    pub zoomed_out: bool,
+    /// Node box height in rows: [`BOX_H`], or 1 when zoomed out.
+    pub box_h: u16,
+    /// Size in cells of the area the layout fills. The panel size, or larger
+    /// when zoomed out with more nodes than the panel has room for; the panel
+    /// then shows a part of it (see [`App::viewport`]).
+    canvas: (u16, u16),
+    /// Where the panel looks on the canvas, in cells from the centred
+    /// position. Kept within the canvas by `viewport`.
+    pan: (i32, i32),
+    /// The user panned by hand: the selected agent is no longer scrolled
+    /// into view, until the selection changes.
+    pan_free: bool,
+    /// The selection `pan_free` belongs to.
+    pan_for: usize,
     pub help: bool,
     /// The roster panel shows cost by agent type instead of agents.
     pub cost_view: bool,
@@ -109,6 +126,12 @@ impl App {
             box_w: 24,
             hidden: 0,
             hidden_flagged: 0,
+            zoomed_out: false,
+            box_h: BOX_H as u16,
+            canvas: (100, 30),
+            pan: (0, 0),
+            pan_free: false,
+            pan_for: 0,
             help: false,
             cost_view: false,
             panes: Panes::default(),
@@ -159,6 +182,120 @@ impl App {
         let n = self.world.order.len() as i32;
         self.selected = (self.selected as i32 + delta).clamp(0, (n - 1).max(0)) as usize;
         self.follow = false;
+        self.pan_free = false;
+    }
+
+    /// Zoom the graph out (one-line nodes, every agent up to [`ZOOM_NODES`])
+    /// or back in. The view returns to the selected agent.
+    pub fn zoom(&mut self, out: bool) {
+        if self.zoomed_out != out {
+            self.zoomed_out = out;
+            self.pan = (0, 0);
+        }
+        self.pan_free = false;
+    }
+
+    /// Pan the zoomed-out graph by a quarter of the panel per step, `dx`
+    /// steps right and `dy` steps down, stopping at the canvas edges. Does
+    /// nothing when the whole layout is in the panel. Stops following, so
+    /// the view is not pulled back to the agent that acted last.
+    pub fn pan(&mut self, dx: i32, dy: i32) {
+        let ((x0, x1), (y0, y1)) = self.pan_range();
+        if (x0, y0) == (x1, y1) {
+            return;
+        }
+        let step = (
+            (i32::from(self.view.0) / 4).max(4),
+            (i32::from(self.view.1) / 4).max(2),
+        );
+        let to = |at: i32, d: i32, step: i32| at.saturating_add(d.saturating_mul(step));
+        self.pan = (
+            to(self.pan.0, dx, step.0).clamp(x0, x1),
+            to(self.pan.1, dy, step.1).clamp(y0, y1),
+        );
+        self.pan_free = true;
+        self.follow = false;
+    }
+
+    /// Size in cells of the area the graph layout fills: the panel, or more
+    /// when zoomed out.
+    pub fn canvas(&self) -> (u16, u16) {
+        if self.zoomed_out {
+            self.canvas
+        } else {
+            self.view
+        }
+    }
+
+    /// Geometry of the graph as laid out: the canvas and the node box size.
+    pub fn graph_space(&self) -> Space {
+        Space::sized(self.canvas(), self.box_w, self.box_h)
+    }
+
+    /// The range `pan` may take per axis: the cells the canvas is larger
+    /// than the panel, split around the centred position.
+    fn pan_range(&self) -> ((i32, i32), (i32, i32)) {
+        let canvas = self.canvas();
+        let axis = |canvas: u16, view: u16| {
+            let extra = (i32::from(canvas) - i32::from(view)).max(0);
+            (-(extra / 2), extra - extra / 2)
+        };
+        (axis(canvas.0, self.view.0), axis(canvas.1, self.view.1))
+    }
+
+    /// Canvas cell shown in the panel's top-left corner. `(0, 0)` when the
+    /// canvas is the panel; negative while a canvas smaller than the panel
+    /// is centred in it (one frame after the panel grew).
+    pub fn viewport(&self) -> (i32, i32) {
+        let canvas = self.canvas();
+        let ((x0, x1), (y0, y1)) = self.pan_range();
+        let base = |canvas: u16, view: u16| (i32::from(canvas) - i32::from(view)).div_euclid(2);
+        (
+            base(canvas.0, self.view.0) + self.pan.0.clamp(x0, x1),
+            base(canvas.1, self.view.1) + self.pan.1.clamp(y0, y1),
+        )
+    }
+
+    /// Whether the canvas continues past the panel's left, right, top and
+    /// bottom edge.
+    pub fn more(&self) -> [bool; 4] {
+        let (x, y) = self.viewport();
+        let canvas = self.canvas();
+        [
+            x > 0,
+            x + i32::from(self.view.0) < i32::from(canvas.0),
+            y > 0,
+            y + i32::from(self.view.1) < i32::from(canvas.1),
+        ]
+    }
+
+    /// Top-left cell of a node's box, relative to the panel's top-left
+    /// corner, where the node is now (it may still be moving). The box can
+    /// lie partly or wholly outside the panel when zoomed out.
+    pub fn node_cell(&self, id: &str) -> Option<(i32, i32)> {
+        let n = self.nodes.get(id)?;
+        let space = self.graph_space();
+        let (x, y) = space.cell((n.x * space.rx, n.y * space.ry));
+        let (vx, vy) = self.viewport();
+        Some((x - vx, y - vy))
+    }
+
+    /// Scroll the panel the least needed to show the whole box whose
+    /// top-left canvas cell is `cell`.
+    fn reveal_cell(&mut self, cell: (i32, i32)) {
+        let (vx, vy) = self.viewport();
+        let axis = |at: i32, size: u16, view: u16, v: i32| {
+            // The start wins: a box larger than the panel shows its start.
+            v.max(at + i32::from(size) - i32::from(view)).min(at) - v
+        };
+        self.pan.0 += axis(cell.0, self.box_w, self.view.0, vx);
+        self.pan.1 += axis(cell.1, self.box_h, self.view.1, vy);
+        self.clamp_pan();
+    }
+
+    fn clamp_pan(&mut self) {
+        let ((x0, x1), (y0, y1)) = self.pan_range();
+        self.pan = (self.pan.0.clamp(x0, x1), self.pan.1.clamp(y0, y1));
     }
 
     /// Apply the event at the cursor and move past it. Returns whether it
@@ -428,8 +565,12 @@ impl App {
         let pinned = (!self.follow)
             .then(|| self.world.order.get(self.selected))
             .flatten();
-        let bound = node_bound(self.view);
-        let visible = choose_visible(&self.world, cap, bound, pinned.map(String::as_str));
+        let pinned = pinned.map(String::as_str);
+        let visible = if self.zoomed_out {
+            choose_visible(&self.world, ZOOM_NODES, ZOOM_NODES, pinned)
+        } else {
+            choose_visible(&self.world, cap, node_bound(self.view), pinned)
+        };
         self.hidden = self.world.order.len() - visible.len();
         self.hidden_flagged = self
             .world
@@ -437,9 +578,30 @@ impl App {
             .values()
             .filter(|a| a.health.flag().is_flagged() && !visible.contains(&a.id))
             .count();
-        self.box_w = fit_box_width(self.view, visible.len());
-        let space = Space::new(self.view, self.box_w);
+        if self.zoomed_out {
+            self.box_w = ZOOM_BOX_W;
+            self.box_h = ZOOM_BOX_H;
+            self.canvas = zoom_canvas(self.view, visible.len());
+        } else {
+            self.box_w = fit_box_width(self.view, visible.len());
+            self.box_h = BOX_H as u16;
+            self.canvas = self.view;
+        }
+        let space = self.graph_space();
         let targets = layout(&self.world, &visible, &space);
+        // Keep the selected agent in view: where its box is going, not where
+        // it is, so the view does not trail a node that is still moving.
+        if self.pan_for != self.selected {
+            self.pan_for = self.selected;
+            self.pan_free = false;
+        }
+        self.clamp_pan();
+        let selected = self.world.order.get(self.selected);
+        if let Some(&(x, y)) = selected.and_then(|id| targets.get(id)) {
+            if !self.pan_free {
+                self.reveal_cell(space.cell((x * space.rx, y * space.ry)));
+            }
+        }
         let ease = 1.0 - (-dt as f32 * 6.0).exp();
         for id in &visible {
             let (tx, ty) = targets[id];
@@ -948,43 +1110,77 @@ pub struct Space {
     pub rx: f32,
     pub ry: f32,
     pub box_w: f32,
-    /// Panel size in cells.
+    pub box_h: f32,
+    /// Size in cells of the area the layout fills: the panel, or a larger
+    /// canvas when zoomed out.
     pub view: (u16, u16),
 }
 
+/// Node box height in rows, unless zoomed out.
 pub const BOX_H: f32 = 3.0;
+/// Node box size when zoomed out: one line.
+pub const ZOOM_BOX_W: u16 = 18;
+pub const ZOOM_BOX_H: u16 = 1;
+/// Most nodes the zoomed-out graph lays out. The layout compares every pair
+/// of boxes on every tick, so the count is bounded; agents past it stay
+/// reachable, because the selected one always gets a node.
+pub const ZOOM_NODES: usize = 96;
+/// Most rings of columns and rows `zoom_canvas` adds around the panel.
+const ZOOM_RINGS: u16 = 8;
+
+/// Canvas for `n` zoomed-out nodes in a graph panel of `view` cells: the
+/// panel itself when it has a [`Space::slots`] slot per node, else the panel
+/// grown by a column and a row of slots on every side until it has. Growing
+/// only as far as needed keeps panning short.
+pub fn zoom_canvas(view: (u16, u16), n: usize) -> (u16, u16) {
+    let grown = |k: u16| {
+        (
+            view.0.saturating_add(k * 2 * (ZOOM_BOX_W + 2)),
+            view.1.saturating_add(k * 2 * (ZOOM_BOX_H + 1)),
+        )
+    };
+    (0..ZOOM_RINGS)
+        .map(grown)
+        .find(|&c| n <= Space::sized(c, ZOOM_BOX_W, ZOOM_BOX_H).slots().len())
+        .unwrap_or(grown(ZOOM_RINGS))
+}
 
 impl Space {
     pub fn new(view: (u16, u16), box_w: u16) -> Self {
+        Self::sized(view, box_w, BOX_H as u16)
+    }
+
+    pub fn sized(view: (u16, u16), box_w: u16, box_h: u16) -> Self {
         Self {
             rx: ((view.0 as f32 - box_w as f32) / 2.0 - 1.0).max(1.0),
-            ry: ((view.1 as f32 - BOX_H) / 2.0 - 0.5).max(1.0),
+            ry: ((view.1 as f32 - box_h as f32) / 2.0 - 0.5).max(1.0),
             box_w: box_w as f32,
+            box_h: box_h as f32,
             view,
         }
     }
 
-    /// Top-left cell of a box centred at `(x, y)` cells from the panel
-    /// centre, clamped into the panel the way `ui` draws it.
-    fn cell(&self, (x, y): (f32, f32)) -> (i32, i32) {
+    /// Top-left cell of a box centred at `(x, y)` cells from the centre,
+    /// clamped into the area; `ui` draws the box there.
+    pub fn cell(&self, (x, y): (f32, f32)) -> (i32, i32) {
         let (w, h) = (self.view.0 as f32, self.view.1 as f32);
-        let bw = self.box_w;
+        let (bw, bh) = (self.box_w, self.box_h);
         let left = (w / 2.0 + x - bw / 2.0).round() as i32;
-        let top = (h / 2.0 + y - BOX_H / 2.0).round() as i32;
+        let top = (h / 2.0 + y - bh / 2.0).round() as i32;
         (
             left.clamp(0, (w - bw).max(0.0) as i32),
-            top.clamp(0, (h - BOX_H).max(0.0) as i32),
+            top.clamp(0, (h - bh).max(0.0) as i32),
         )
     }
 
     /// Whether boxes at these two cells share a cell.
     fn overlap(&self, a: (i32, i32), b: (i32, i32)) -> bool {
-        (a.0 - b.0).abs() < self.box_w as i32 && (a.1 - b.1).abs() < BOX_H as i32
+        (a.0 - b.0).abs() < self.box_w as i32 && (a.1 - b.1).abs() < self.box_h as i32
     }
 
     /// Box centres, in cells from the panel centre, of a grid where no two
     /// boxes share a cell and the middle one is the root's: columns
-    /// `box_w + 2` apart and rows `BOX_H + 1` apart, the outermost pulled in
+    /// `box_w + 2` apart and rows `box_h + 1` apart, the outermost pulled in
     /// to the panel edge when there is room for the box but not the gap.
     pub fn slots(&self) -> Vec<(f32, f32)> {
         let axis = |r: f32, size: f32, step: f32| -> Vec<f32> {
@@ -1002,7 +1198,7 @@ impl Space {
             at
         };
         let xs = axis(self.rx, self.box_w, self.box_w + 2.0);
-        let ys = axis(self.ry, BOX_H, BOX_H + 1.0);
+        let ys = axis(self.ry, self.box_h, self.box_h + 1.0);
         ys.iter()
             .flat_map(|&y| xs.iter().map(move |&x| (x, y)))
             .collect()
@@ -1140,7 +1336,7 @@ fn settle(order: &[String], pos: &mut HashMap<String, (f32, f32)>, space: &Space
 
 /// Push overlapping boxes apart, in cell space. The root stays centred.
 fn separate(order: &[String], pos: &mut HashMap<String, (f32, f32)>, space: &Space) {
-    let (min_dx, min_dy) = (space.box_w + 2.0, BOX_H + 1.0);
+    let (min_dx, min_dy) = (space.box_w + 2.0, space.box_h + 1.0);
     let mut p: Vec<(f32, f32)> = order
         .iter()
         .map(|id| {
@@ -1508,6 +1704,221 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A session with `n` subagents, all running, every fifth one under the
+    /// agent before it, shown in a graph panel of `view` cells.
+    fn swarm(n: usize, view: (u16, u16)) -> App {
+        let mut app = App::new(Box::new(NoEvents), Mode::Replay, "root", "t");
+        for i in 0..n {
+            let parent = if i % 5 == 4 {
+                format!("a{}", i - 1)
+            } else {
+                ROOT.to_string()
+            };
+            spawn(&mut app.world, &format!("a{i}"), &parent, i as i64);
+        }
+        app.view = view;
+        settle_view(&mut app);
+        app
+    }
+
+    /// Long enough for every node to reach its place.
+    fn settle_view(app: &mut App) {
+        for _ in 0..90 {
+            app.tick(1.0 / 30.0);
+        }
+    }
+
+    /// Whether the whole box of `id` is inside the panel.
+    fn in_view(app: &App, id: &str) -> bool {
+        let Some((x, y)) = app.node_cell(id) else {
+            return false;
+        };
+        let (w, h) = (i32::from(app.view.0), i32::from(app.view.1));
+        let (bw, bh) = (i32::from(app.box_w), i32::from(app.box_h));
+        x >= 0 && y >= 0 && x + bw <= w && y + bh <= h
+    }
+
+    #[test]
+    fn zoom_canvas_has_a_slot_for_every_node() {
+        for view in [(1, 1), (30, 8), (58, 13), (98, 24), (158, 38), (400, 100)] {
+            for n in [1, 2, 17, 31, ZOOM_NODES] {
+                let canvas = zoom_canvas(view, n);
+                assert!(canvas.0 >= view.0 && canvas.1 >= view.1);
+                let slots = |c| Space::sized(c, ZOOM_BOX_W, ZOOM_BOX_H).slots().len();
+                assert!(n <= slots(canvas), "{view:?} n={n}: {canvas:?}");
+                // No larger than needed: the panel itself when it has room.
+                if n <= slots(view) {
+                    assert_eq!(canvas, view, "n={n}");
+                }
+            }
+        }
+        // 31 one-line nodes fit the graph panel of a 140x40 terminal.
+        assert_eq!(zoom_canvas((98, 24), 31), (98, 24));
+        assert!(zoom_canvas((58, 8), 31).0 > 58);
+    }
+
+    #[test]
+    fn thirty_active_agents_are_all_reachable_zoomed_out() {
+        // Graph panels of 60x18, 80x24, 100x30 and 140x40 terminals, and the
+        // smallest panel that is drawn.
+        for view in [(30, 8), (58, 8), (78, 13), (98, 19), (98, 24)] {
+            let mut app = swarm(30, view);
+            assert_eq!(app.world.running(), 30);
+            // Zoomed in, the graph has room for a part of them only.
+            assert!(app.hidden > 0, "{view:?}");
+            app.zoom(true);
+            settle_view(&mut app);
+            assert_eq!(app.hidden, 0, "{view:?}");
+            assert_eq!(app.nodes.len(), 31);
+            assert_eq!((app.box_w, app.box_h), (ZOOM_BOX_W, ZOOM_BOX_H));
+
+            // No two nodes share a cell.
+            let cells: Vec<(i32, i32)> = app
+                .world
+                .order
+                .iter()
+                .map(|id| app.node_cell(id).unwrap())
+                .collect();
+            for (i, a) in cells.iter().enumerate() {
+                for b in &cells[i + 1..] {
+                    let apart = (a.0 - b.0).abs() >= i32::from(ZOOM_BOX_W) || a.1 != b.1;
+                    assert!(apart, "{view:?}: nodes overlap at {a:?} and {b:?}");
+                }
+            }
+
+            // Selecting an agent brings its whole node into the panel.
+            app.select(-100);
+            for i in 0..app.world.order.len() {
+                assert_eq!(app.selected, i);
+                settle_view(&mut app);
+                let id = app.world.order[i].clone();
+                assert!(in_view(&app, &id), "{view:?}: {id} not in view");
+                app.select(1);
+            }
+
+            // Panning alone reaches every node too: sweep the canvas.
+            let mut seen = std::collections::HashSet::new();
+            app.pan(-100, -100);
+            loop {
+                loop {
+                    let ids = app.world.order.iter();
+                    seen.extend(ids.filter(|id| in_view(&app, id)).cloned());
+                    let before = app.viewport();
+                    app.pan(1, 0);
+                    if app.viewport() == before {
+                        break;
+                    }
+                }
+                let before = app.viewport().1;
+                app.pan(-100, 1);
+                if app.viewport().1 == before {
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), 31, "{view:?}: panning misses nodes");
+        }
+    }
+
+    #[test]
+    fn pan_stops_at_the_canvas_edges() {
+        let mut app = swarm(30, (58, 8));
+        // Zoomed in, the layout is the panel: nothing to pan.
+        app.follow = true;
+        app.pan(1, 1);
+        assert_eq!(app.viewport(), (0, 0));
+        assert!(app.follow, "a pan that cannot move changes nothing");
+        assert_eq!(app.more(), [false; 4]);
+
+        app.zoom(true);
+        settle_view(&mut app);
+        let (cw, ch) = app.canvas();
+        assert!(cw > 58 && ch > 8, "canvas {cw}x{ch}");
+        for _ in 0..3 {
+            app.pan(-100, -100);
+            assert_eq!(app.viewport(), (0, 0));
+            assert_eq!(app.more(), [false, true, false, true]);
+        }
+        assert!(!app.follow);
+        for _ in 0..3 {
+            app.pan(i32::MAX, i32::MAX);
+            assert_eq!(app.viewport(), (i32::from(cw) - 58, i32::from(ch) - 8));
+            assert_eq!(app.more(), [true, false, true, false]);
+        }
+        // One step is a quarter of the panel.
+        app.pan(-1, -1);
+        let (x, y) = app.viewport();
+        assert_eq!((x, y), (i32::from(cw) - 58 - 14, i32::from(ch) - 8 - 2));
+        // A hand-set view stays while the selection does.
+        settle_view(&mut app);
+        assert_eq!(app.viewport(), (x, y));
+
+        // A larger panel takes the whole layout: the view cannot move, and a
+        // pan left over from the small panel is dropped.
+        app.view = (158, 38);
+        settle_view(&mut app);
+        assert_eq!(app.canvas(), (158, 38));
+        app.pan(1, 1);
+        assert_eq!(app.viewport(), (0, 0));
+
+        // Zooming in again is the panel-sized graph, boxes three rows high.
+        app.zoom(false);
+        settle_view(&mut app);
+        assert_eq!(app.canvas(), app.view);
+        assert_eq!(app.box_h, BOX_H as u16);
+    }
+
+    #[test]
+    fn selection_moves_the_viewport() {
+        let mut app = swarm(30, (58, 8));
+        app.zoom(true);
+        settle_view(&mut app);
+        app.pan(-100, -100);
+        let corner = app.viewport();
+        let order = app.world.order.clone();
+        let far = order
+            .iter()
+            .rposition(|id| !in_view(&app, id))
+            .expect("a node outside the panel");
+        // Panning by hand may leave the selected agent out of view.
+        let selected = order[app.selected].clone();
+        app.pan(100, 100);
+        settle_view(&mut app);
+        assert!(!in_view(&app, &selected) || app.viewport() != corner);
+        app.pan(-100, -100);
+        assert_eq!(app.viewport(), corner);
+
+        app.select(far as i32 - app.selected as i32);
+        assert_eq!(app.selected, far);
+        settle_view(&mut app);
+        assert_ne!(app.viewport(), corner, "the view did not follow");
+        assert!(in_view(&app, &order[far]));
+
+        // Following: the view goes to the agent that acted last.
+        app.follow = true;
+        app.pan(-100, -100);
+        assert!(!app.follow);
+        app.follow = true;
+        app.selected = 0;
+        settle_view(&mut app);
+        assert!(in_view(&app, ROOT));
+    }
+
+    #[test]
+    fn zoomed_out_graph_is_bounded_and_keeps_the_selection() {
+        let mut app = swarm(ZOOM_NODES + 40, (98, 24));
+        app.zoom(true);
+        settle_view(&mut app);
+        assert_eq!(app.nodes.len(), ZOOM_NODES);
+        assert_eq!(app.hidden, 41);
+        // An agent past the bound gets a node when it is selected.
+        let last = app.world.order.len() - 1;
+        let id = app.world.order[last].clone();
+        assert!(!app.nodes.contains_key(&id));
+        app.select(last as i32);
+        settle_view(&mut app);
+        assert!(in_view(&app, &id), "selected agent not shown");
     }
 
     #[test]
