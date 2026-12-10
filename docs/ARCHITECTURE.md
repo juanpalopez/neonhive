@@ -219,7 +219,7 @@ are composed cell by cell, which is what lets the spawn and dissolve effects
 replace individual characters.
 
 The Gantt view that `t` shows in place of the graph is split along the pipeline.
-`src/timeline.rs` is its model: the view state (`GanttView`, kept in `App`: whether
+`src/gantt.rs` is its model: the view state (`GanttView`, kept in `App`: whether
 it is on, and the row scroll), the rows (`rows`: every agent followed by its
 subagents), selection stepping by row (`step`, which `App::select` uses, because
 rows are in tree order and the roster is in spawn order), each agent's run intervals

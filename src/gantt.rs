@@ -440,7 +440,7 @@ mod tests {
         // Pipeline: World -> App -> ui. The model reads World only, and
         // App reads the model, never the view.
         for (name, src) in [
-            ("timeline.rs", include_str!("timeline.rs")),
+            ("gantt.rs", include_str!("gantt.rs")),
             ("app.rs", include_str!("app.rs")),
         ] {
             for line in src.lines().filter(|l| l.starts_with("use ")) {

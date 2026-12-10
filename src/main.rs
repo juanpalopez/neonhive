@@ -6,13 +6,13 @@ mod compare;
 mod demo;
 mod event;
 mod fx;
+mod gantt;
 mod health;
 mod picker;
 mod pricing;
 mod report;
 mod state;
 mod svg;
-mod timeline;
 mod ui;
 mod util;
 mod watch;
@@ -1392,7 +1392,7 @@ mod tests {
         // Selection keys move by chart row and the inspector follows.
         app.selected = 0;
         press(&mut app, KeyCode::Down);
-        assert_eq!(app.selected, timeline::rows(&app.world)[1].agent.order);
+        assert_eq!(app.selected, gantt::rows(&app.world)[1].agent.order);
         assert!(!app.follow);
         // While typing a search it is just a character.
         press(&mut app, KeyCode::Char('/'));

@@ -2,7 +2,7 @@
 //! it ran on a shared time axis. It shows which agents overlapped, which
 //! subagent a parent waited for, and where the wall time went.
 //!
-//! The rows, the runs and the axis come from [`crate::timeline`], derived
+//! The rows, the runs and the axis come from [`crate::gantt`], derived
 //! each frame from `World` on the world clock. Every cut in the axis is
 //! drawn as one `≈` column with the length cut beside it where it fits, and
 //! the total in the panel title, so the axis never passes compressed time
@@ -12,8 +12,8 @@ use super::{agent_color, bold, fg, pane_for, status_style, title_room, HEALTH_GL
 use crate::app::{App, Panel};
 use crate::event::ROOT;
 use crate::fx;
+use crate::gantt::{self, Axis, Row};
 use crate::state::{Status, World};
-use crate::timeline::{self, Axis, Row};
 use crate::util::{clean, fmt_dur};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -215,13 +215,13 @@ fn title_parts(
 /// Draw the Gantt view into the graph panel's area.
 pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
     let world = &app.world;
-    let rows = timeline::rows(world);
-    let (start, now) = timeline::span(app.applied(), world);
+    let rows = gantt::rows(world);
+    let (start, now) = gantt::span(app.applied(), world);
     let inner = Block::bordered().inner(area);
     let width = inner.width as usize;
     let label_w = (width / 3).clamp(16, 36).min(width);
     let cols = width.saturating_sub(label_w + 1);
-    let quiet = timeline::quiet(app.applied(), world, start, now);
+    let quiet = gantt::quiet(app.applied(), world, start, now);
     let axis = Axis::new(start, now, &quiet, cols);
 
     let legend = inner.height >= 8;
@@ -230,9 +230,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
         .iter()
         .position(|r| r.agent.order == app.selected)
         .unwrap_or(0);
-    let scroll = timeline::scroll_for(app.gantt.scroll, sel, rows.len(), shown.max(1));
+    let scroll = gantt::scroll_for(app.gantt.scroll, sel, rows.len(), shown.max(1));
 
-    let peak = timeline::peak_parallel(world, start, now);
+    let peak = gantt::peak_parallel(world, start, now);
     let paged = (rows.len() > shown).then(|| {
         let to = (scroll + shown).min(rows.len());
         format!(" rows {}-{to} of {} ", scroll + 1, rows.len())
@@ -261,7 +261,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
             let line = Rect::new(inner.x, y, inner.width, 1);
             buf.set_style(line, Style::default().bg(fx::GRID.c()));
         }
-        let ran = timeline::ran(world, row.agent, start, now);
+        let ran = gantt::ran(world, row.agent, start, now);
         let cells = label(world, row, selected, ran, label_w);
         for (c, (ch, style)) in cells.into_iter().enumerate() {
             put(buf, x0 + c, y, ch, style);
@@ -315,7 +315,7 @@ fn draw_bar(
         Status::Done => ('▓', None),
         Status::Failed => ('▒', Some('✖')),
     };
-    let runs = timeline::runs(a, axis.start, axis.end);
+    let runs = gantt::runs(a, axis.start, axis.end);
     let bars: Vec<_> = runs.iter().map(|&(f, t)| axis.bar(f, t)).collect();
     let (Some(first), Some(&(from, to))) = (bars.first().copied(), runs.last()) else {
         return;
@@ -352,7 +352,7 @@ mod tests {
     use super::*;
     use crate::app::Mode;
     use crate::event::{Event, Kind, Source};
-    use crate::timeline::*;
+    use crate::gantt::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
