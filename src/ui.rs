@@ -195,6 +195,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 /// Marks the replay position on the timeline.
 const TIMELINE_HEAD: char = '┃';
+/// The head on a column that holds an error: the head with a bar across it.
+const TIMELINE_HEAD_ERROR: char = '╋';
+/// An error column: a full-height shaded cell, so that it shows without
+/// colour and still reads as a tall bar.
+const TIMELINE_ERROR: char = '▓';
 /// Brightness of an error column after the position, so the played part of
 /// the timeline still stands out.
 const TIMELINE_AHEAD: f32 = 0.55;
@@ -203,7 +208,9 @@ const TIMELINE_AHEAD: f32 = 0.55;
 /// of the session with a bar for how many events fall in it, and the session
 /// length. Columns before the position are bright, the position is
 /// `TIMELINE_HEAD`, the rest is dim. A column with an error in it
-/// (`App::error_cols`) is red instead: the bar keeps its height.
+/// (`App::error_cols`) is `TIMELINE_ERROR` in red, and the head on one is
+/// `TIMELINE_HEAD_ERROR`, so that errors show without colour too; they
+/// give up the bar's height for it.
 fn draw_timeline(buf: &mut Buffer, area: Rect, app: &mut App) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -233,11 +240,12 @@ fn draw_timeline(buf: &mut Buffer, area: Rect, app: &mut App) {
         };
         let error = errors.get(i) == Some(&true);
         let (ch, style) = match i.cmp(&head) {
+            std::cmp::Ordering::Equal if error => (TIMELINE_HEAD_ERROR, bold(head_color)),
             std::cmp::Ordering::Equal => (TIMELINE_HEAD, bold(head_color)),
-            std::cmp::Ordering::Less if error => (BARS[level.min(7)], fg(fx::RED)),
+            std::cmp::Ordering::Less if error => (TIMELINE_ERROR, fg(fx::RED)),
             std::cmp::Ordering::Less => (BARS[level.min(7)], fg(fx::CYAN)),
             std::cmp::Ordering::Greater if error => {
-                (BARS[level.min(7)], fg(fx::RED.scale(TIMELINE_AHEAD)))
+                (TIMELINE_ERROR, fg(fx::RED.scale(TIMELINE_AHEAD)))
             }
             std::cmp::Ordering::Greater => (BARS[level.min(7)], fg(fx::DIM)),
         };
@@ -1440,7 +1448,8 @@ mod tests {
     /// captions: the timeline is the row above the footer.
     fn head_col(text: &str, h: u16) -> Option<usize> {
         let row = text.lines().nth(h as usize - 2)?;
-        row.chars().position(|c| c == TIMELINE_HEAD)
+        row.chars()
+            .position(|c| c == TIMELINE_HEAD || c == TIMELINE_HEAD_ERROR)
     }
 
     #[test]
@@ -1531,6 +1540,17 @@ mod tests {
             let ahead = timeline_cols(&start, h, fx::RED.scale(TIMELINE_AHEAD));
             assert!(!ahead.is_empty(), "{w}x{h}: the demo has errors");
             assert!(timeline_cols(&start, h, fx::RED).is_empty());
+            // The marks show without colour: the glyph is in the text, on
+            // exactly the columns that are red.
+            let row = frame(&mut app, w, h);
+            let row = row.lines().nth(h as usize - 2).unwrap();
+            let glyphs: Vec<u16> = row
+                .chars()
+                .enumerate()
+                .filter(|&(_, c)| c == TIMELINE_ERROR)
+                .map(|(i, _)| i as u16)
+                .collect();
+            assert_eq!(glyphs, ahead, "{w}x{h}:\n{row}");
 
             assert!(app.jump_error(1));
             app.tick(1.0 / 30.0);
@@ -1541,6 +1561,9 @@ mod tests {
             assert!(text.contains("PAUSED"), "{w}x{h}:\n{text}");
             let head = head_col(&text, h).expect("timeline head") as u16;
             assert!(head > 7, "{w}x{h}:\n{text}");
+            // The head stands on the error: it says so.
+            let row = text.lines().nth(h as usize - 2).unwrap();
+            assert_eq!(row.chars().nth(head as usize), Some(TIMELINE_HEAD_ERROR));
             // The inspector is on the agent the error belongs to.
             let agent = &app.world.agents[&app.world.order[app.selected]];
             assert!(agent.errors > 0 || agent.status == Status::Failed);
