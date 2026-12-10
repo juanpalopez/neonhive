@@ -3,7 +3,7 @@
 mod gantt;
 
 use crate::app::{
-    log_who, side_width, stream_height, App, Mode, Panel, Space, BODY_MIN_H, BORN_SECS, DYING_SECS,
+    log_who, side_width, stream_height, App, Mode, Panel, BODY_MIN_H, BORN_SECS, DYING_SECS,
     SIDE_MIN_TERM_W, STREAM_MIN_H,
 };
 use crate::caption::{self, Tone};
@@ -141,21 +141,27 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.panes.term = (area.width, area.height);
     app.panes.side_shown = area.width >= SIDE_MIN_TERM_W;
     let mut log_h = stream_height(app.panes.stream_h, area.height);
-    // Captions sit between the stream and the footer. Their two rows come
-    // from the graph while it keeps BODY_MIN_H rows, then from the stream
-    // while it keeps STREAM_MIN_H.
-    let cap_h = if app.captions {
-        let spare = area.height.saturating_sub(2 + log_h + BODY_MIN_H);
-        let take = 2.min(spare + log_h.saturating_sub(STREAM_MIN_H));
+    // Captions (two rows) and the timeline (one row) sit between the stream
+    // and the footer. Their rows come from the graph while it keeps
+    // BODY_MIN_H rows, then from the stream while it keeps STREAM_MIN_H.
+    // Captions are served first, so on the smallest terminal that shows
+    // both there may be no row left for the timeline.
+    let mut taken = 0;
+    let mut claim = |want: u16| {
+        let spare = area.height.saturating_sub(2 + log_h + taken + BODY_MIN_H);
+        let take = want.min(spare + log_h.saturating_sub(STREAM_MIN_H));
         log_h -= take.saturating_sub(spare);
+        taken += take;
         take
-    } else {
-        0
     };
-    let [header, body, log, cap, footer] = Layout::vertical([
+    let cap_h = if app.captions { claim(2) } else { 0 };
+    // Only where the position can be moved: a replay, or the demo.
+    let time_h = if app.can_step() { claim(1) } else { 0 };
+    let [header, body, log, timeline, cap, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(log_h),
+        Constraint::Length(time_h),
         Constraint::Length(cap_h),
         Constraint::Length(1),
     ])
@@ -186,11 +192,74 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         draw_log(buf, log, app);
     }
+    draw_timeline(buf, timeline, app);
     draw_caption(buf, cap, app);
     draw_footer(buf, footer, app);
     if app.help {
         draw_help(buf, area);
     }
+}
+
+/// Marks the replay position on the timeline.
+const TIMELINE_HEAD: char = '┃';
+/// The head on a column that holds an error: the head with a bar across it.
+const TIMELINE_HEAD_ERROR: char = '╋';
+/// An error column: a full-height shaded cell, so that it shows without
+/// colour and still reads as a tall bar.
+const TIMELINE_ERROR: char = '▓';
+/// Brightness of an error column after the position, so the played part of
+/// the timeline still stands out.
+const TIMELINE_AHEAD: f32 = 0.55;
+
+/// The timeline: time since the session started, one column per equal slice
+/// of the session with a bar for how many events fall in it, and the session
+/// length. Columns before the position are bright, the position is
+/// `TIMELINE_HEAD`, the rest is dim. A column with an error in it
+/// (`App::error_cols`) is `TIMELINE_ERROR` in red, and the head on one is
+/// `TIMELINE_HEAD_ERROR`, so that errors show without colour too; they
+/// give up the bar's height for it.
+fn draw_timeline(buf: &mut Buffer, area: Rect, app: &mut App) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let (start, end) = app.span().unwrap_or((0, 0));
+    let at = app.position_ts();
+    let left = format!(" {} ", fmt_dur(at - start));
+    let right = format!(" {} ", fmt_dur(end - start));
+    let width = area.width as usize;
+    let cols = width.saturating_sub(left.chars().count() + right.chars().count());
+    let head = app.timeline_col(at, cols);
+    let head_color = if app.mode == Mode::Live {
+        fx::GREEN
+    } else {
+        fx::YELLOW
+    };
+    let errors = app.error_cols(cols);
+    let counts = app.density(cols);
+    let max = counts.iter().copied().max().unwrap_or(0).max(1);
+    let mut spans = vec![Span::styled(left, bold(fx::TEXT))];
+    for (i, &n) in counts.iter().enumerate() {
+        // An empty slice keeps the lowest bar, so the track has no holes;
+        // the square root keeps one burst from flattening the rest.
+        let level = match n {
+            0 => 0,
+            n => 1 + (f64::from(n) / f64::from(max)).sqrt().mul_add(6.0, 0.5) as usize,
+        };
+        let error = errors.get(i) == Some(&true);
+        let (ch, style) = match i.cmp(&head) {
+            std::cmp::Ordering::Equal if error => (TIMELINE_HEAD_ERROR, bold(head_color)),
+            std::cmp::Ordering::Equal => (TIMELINE_HEAD, bold(head_color)),
+            std::cmp::Ordering::Less if error => (TIMELINE_ERROR, fg(fx::RED)),
+            std::cmp::Ordering::Less => (BARS[level.min(7)], fg(fx::CYAN)),
+            std::cmp::Ordering::Greater if error => {
+                (TIMELINE_ERROR, fg(fx::RED.scale(TIMELINE_AHEAD)))
+            }
+            std::cmp::Ordering::Greater => (BARS[level.min(7)], fg(fx::DIM)),
+        };
+        spans.push(Span::styled(ch.to_string(), style));
+    }
+    spans.push(Span::styled(right, fg(fx::DIM)));
+    Line::from(spans).render(Rect::new(area.x, area.y, area.width, 1), buf);
 }
 
 /// The caption for the most recent event: what happened, then what it means.
@@ -266,10 +335,22 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
         line.render(area, buf);
         return;
     }
-    // The step keys do nothing in a live session, so they are not offered.
-    let step = if app.can_step() { ". , step  " } else { "" };
-    let keys = format!(" ? help  tab focus  z full  ↑↓ select/scroll  / search  [ ] < > resize  f follow  c cost  space pause  {step}e captions  +/- speed  r replay  l live  esc back  q quit");
+    // The step, jump and error keys do nothing in a live session, so they
+    // are not offered.
+    let step = if app.can_step() {
+        ". , step  { } jump  x X error  "
+    } else {
+        ""
+    };
+    let keys = format!(" ? help  tab focus  z full  ↑↓ select/scroll  o i zoom  wasd pan  / search  [ ] < > resize  f follow  c cost  space pause  {step}e captions  +/- speed  r replay  l live  esc back  q quit");
     let mut spans = Vec::new();
+    // First, so that it shows at any width.
+    if let Some(notice) = app.notice() {
+        spans.extend([
+            Span::styled(format!(" {notice} "), bold(fx::YELLOW)),
+            Span::styled("│", fg(fx::DIM)),
+        ]);
+    }
     if !p.query.is_empty() {
         let grep = if p.filter { "& all lines" } else { "& grep" };
         spans.extend([
@@ -424,21 +505,32 @@ fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
     if app.gantt.on {
         return gantt::draw(buf, area, app);
     }
-    let block = pane_for(
-        " NEURAL TOPOLOGY ",
-        app,
-        Panel::Graph,
-        area.width,
-        Vec::new(),
-    );
+    // Zoomed out: say so, and which way the layout continues past the panel.
+    let mut right = Vec::new();
+    if app.zoomed_out {
+        let more: String = ['←', '→', '↑', '↓']
+            .into_iter()
+            .zip(app.more())
+            .filter_map(|(arrow, on)| on.then_some(arrow))
+            .collect();
+        if !more.is_empty() {
+            right.push((1, Span::styled(format!(" pan {more} "), fg(fx::DIM))));
+        }
+        right.push((2, Span::styled(" zoomed out ", bold(fx::YELLOW))));
+    }
+    let block = pane_for(" NEURAL TOPOLOGY ", app, Panel::Graph, area.width, right);
     let inner = block.inner(area);
     block.render(area, buf);
     if inner.width < 30 || inner.height < 8 {
         return;
     }
     app.view = (inner.width, inner.height);
-    let bw = app.box_w;
-    let space = Space::new(app.view, bw);
+    let (bw, compact) = (app.box_w, app.zoomed_out);
+    // The layout fills the canvas: the panel, or more when zoomed out. The
+    // panel shows the part of it that starts at `viewport`.
+    let space = app.graph_space();
+    let (view_x, view_y) = app.viewport();
+    let origin = (inner.x as i32 - view_x, inner.y as i32 - view_y);
     let clock = app.clock;
     let frame = (clock * 30.0) as u32;
 
@@ -455,8 +547,8 @@ fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
 
     // Node centres in cell coordinates.
     let (rx, ry) = (space.rx, space.ry);
-    let cx = inner.x as f32 + inner.width as f32 / 2.0;
-    let cy = inner.y as f32 + inner.height as f32 / 2.0;
+    let cx = origin.0 as f32 + space.view.0 as f32 / 2.0;
+    let cy = origin.1 as f32 + space.view.1 as f32 / 2.0;
     let pos: HashMap<&str, (f32, f32)> = app
         .nodes
         .iter()
@@ -538,36 +630,31 @@ fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
         )
     });
     for id in ids {
-        let (Some(a), Some(nv), Some(p)) = (
+        let (Some(a), Some(nv), Some((x, y))) = (
             app.world.agents.get(id),
             app.nodes.get(id),
-            pos.get(id.as_str()),
+            app.node_cell(id),
         ) else {
             continue;
         };
-        let x = ((p.0 - bw as f32 / 2.0).round() as i32)
-            .clamp(inner.x as i32, (inner.right() - bw) as i32) as u16;
-        let y =
-            ((p.1 - 1.5).round() as i32).clamp(inner.y as i32, (inner.bottom() - 3) as i32) as u16;
-        let born = ((clock - nv.born) / BORN_SECS).min(1.0) as f32;
-        let dying = nv
-            .dying
-            .map(|d| ((clock - d) / DYING_SECS) as f32)
-            .unwrap_or(0.0);
-        let flash = (1.0 - (clock - nv.flash) / 0.3).clamp(0.0, 1.0) as f32;
-        draw_node(
-            buf,
-            x,
-            y,
-            bw as usize,
-            a,
-            &app.world,
-            *id == selected_id,
+        let look = NodeLook {
+            selected: *id == selected_id,
             clock,
-            born,
-            dying,
-            flash,
-        );
+            born: ((clock - nv.born) / BORN_SECS).min(1.0) as f32,
+            dying: nv
+                .dying
+                .map(|d| ((clock - d) / DYING_SECS) as f32)
+                .unwrap_or(0.0),
+            flash: (1.0 - (clock - nv.flash) / 0.3).clamp(0.0, 1.0) as f32,
+        };
+        // The box is kept inside the canvas; the panel clips it.
+        let at = (inner.x as i32 + x, inner.y as i32 + y);
+        let rows = if compact {
+            vec![node_line(bw as usize, a, &app.world, &look)]
+        } else {
+            node_box(bw as usize, a, &app.world, &look)
+        };
+        draw_node(buf, inner, at, rows, a, &look);
     }
 
     // Scanline sweep.
@@ -645,21 +732,29 @@ fn flag_status(short: &str, budget: usize) -> String {
     .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_node(
-    buf: &mut Buffer,
-    x0: u16,
-    y0: u16,
-    w: usize,
-    a: &Agent,
-    world: &World,
+/// How a node is drawn this frame, apart from what its agent says.
+struct NodeLook {
     selected: bool,
     clock: f64,
+    /// 0..1 while the node appears, 1 after.
     born: f32,
+    /// Above 0 while the node dissolves.
     dying: f32,
+    /// 1..0 after an event on the node.
     flash: f32,
-) {
-    let root = a.id == ROOT;
+}
+
+/// One row of a node: (char, color, bold) per cell.
+type Row = Vec<(char, Rgb, bool)>;
+
+/// Border color of a node, and whether its text is dimmed.
+fn node_colors(a: &Agent, world: &World, look: &NodeLook) -> (Rgb, bool) {
+    let &NodeLook {
+        selected,
+        clock,
+        flash,
+        ..
+    } = look;
     let idle = world.is_idle(a);
     let base = agent_color(a);
     let pulse = 0.8 + 0.2 * ((clock * 5.0 + a.order as f64).sin() as f32);
@@ -675,15 +770,82 @@ fn draw_node(
             }
         }
     };
-    let health = world.health(a);
-    if health.is_flagged() {
+    if world.health(a).is_flagged() {
         border = fx::ORANGE.scale(pulse);
     }
     border = border.mix(fx::WHITE, flash * 0.8);
     if selected {
         border = border.mix(fx::WHITE, 0.45);
     }
-    let dim = a.status != Status::Running || idle;
+    (border, a.status != Status::Running || idle)
+}
+
+/// A zoomed-out node, one row of `w` cells: edge, type glyph, agent type,
+/// as much of the label as fits, a status glyph, edge. The selected node has
+/// solid edges and the root double ones.
+fn node_line(w: usize, a: &Agent, world: &World, look: &NodeLook) -> Row {
+    let root = a.id == ROOT;
+    let (border, dim) = node_colors(a, world, look);
+    let base = agent_color(a);
+    let text = if dim { fx::TEXT.scale(0.55) } else { fx::TEXT };
+    let (left, right) = match (look.selected, root) {
+        (true, _) => ('▐', '▌'),
+        (false, true) => ('║', '║'),
+        (false, false) => ('│', '│'),
+    };
+    let put = |row: &mut Row, s: &str, c: Rgb, b: bool| row.extend(s.chars().map(|ch| (ch, c, b)));
+    // Edges, the type glyph and its space, a space and the status glyph.
+    let room = w.saturating_sub(6);
+    let mut row: Row = vec![(left, border, look.selected)];
+    let name_color = base.mix(fx::WHITE, if dim { 0.0 } else { 0.25 });
+    put(&mut row, if root { "◈ " } else { "◆ " }, name_color, true);
+    let name = if root {
+        clean("MAIN", room)
+    } else {
+        clean(&a.agent_type, room)
+    };
+    let used = name.chars().count();
+    put(&mut row, &name, name_color, true);
+    // The label only when at least three of its characters fit.
+    let label = if a.label.is_empty() { &a.id } else { &a.label };
+    if room >= used + 4 {
+        let style = if look.selected { fx::WHITE } else { text };
+        put(&mut row, " ", text, false);
+        put(&mut row, &clean(label, room - used - 1), style, false);
+    }
+    while row.len() + 3 < w {
+        row.push((' ', text, false));
+    }
+    let health = world.health(a);
+    let (glyph, color) = match a.status {
+        _ if health.is_flagged() => (HEALTH_GLYPH.chars().next().unwrap_or('!'), fx::ORANGE),
+        Status::Running if world.is_idle(a) => ('◌', fx::DIM),
+        Status::Running => {
+            let spin = SPINNER[((look.clock * 12.0) as usize + a.order) % SPINNER.len()];
+            (spin, fx::CYAN.mix(fx::WHITE, look.flash))
+        }
+        Status::Done => ('✔', fx::GREEN.scale(0.6)),
+        Status::Failed => ('✖', fx::RED),
+    };
+    row.push((' ', text, false));
+    row.push((glyph, color, false));
+    row.push((right, border, look.selected));
+    row
+}
+
+/// A node as a box of three rows, `w` cells wide (at least 16).
+fn node_box(w: usize, a: &Agent, world: &World, look: &NodeLook) -> Vec<Row> {
+    let &NodeLook {
+        selected,
+        clock,
+        flash,
+        ..
+    } = look;
+    let root = a.id == ROOT;
+    let idle = world.is_idle(a);
+    let base = agent_color(a);
+    let health = world.health(a);
+    let (border, dim) = node_colors(a, world, look);
     let text = if dim { fx::TEXT.scale(0.55) } else { fx::TEXT };
 
     let (tl, tr, bl, bx, h, v) = if root || selected {
@@ -692,8 +854,6 @@ fn draw_node(
         ('╭', '╮', '╰', '╯', '─', '│')
     };
 
-    // Three rows of (char, color, bold).
-    type Row = Vec<(char, Rgb, bool)>;
     let fill = |row: &mut Row, to: usize| {
         while row.len() < to {
             row.push((h, border, false));
@@ -761,10 +921,28 @@ fn draw_node(
     put(&mut bot, &tokens, text, false);
     fill(&mut bot, w - 1);
     bot.push((bx, border, false));
+    vec![top, mid, bot]
+}
 
+/// Draw a node's rows with their top-left cell at `at`, which may be outside
+/// `clip` (the graph panel): cells outside it are skipped. Applies the
+/// appear and dissolve effects.
+fn draw_node(
+    buf: &mut Buffer,
+    clip: Rect,
+    at: (i32, i32),
+    rows: Vec<Row>,
+    a: &Agent,
+    look: &NodeLook,
+) {
+    let &NodeLook {
+        clock, born, dying, ..
+    } = look;
+    let base = agent_color(a);
     let seed = (clock * 30.0) as u32;
-    for (dy, row) in [top, mid, bot].into_iter().enumerate() {
-        for (dx, (mut ch, mut color, is_bold)) in row.into_iter().take(w).enumerate() {
+    for (dy, row) in rows.into_iter().enumerate() {
+        let w = row.len();
+        for (dx, (mut ch, mut color, is_bold)) in row.into_iter().enumerate() {
             let noise = hash(dx as u32, dy as u32 + a.order as u32 * 3, seed);
             if born < 1.0 && dx as f32 > born * w as f32 {
                 // Materialize: text decodes left to right out of noise.
@@ -783,7 +961,13 @@ fn draw_node(
                 }
                 color = color.scale(1.0 - dying * 0.7);
             }
-            if let Some(cell) = buf.cell_mut((x0 + dx as u16, y0 + dy as u16)) {
+            let (x, y) = (at.0 + dx as i32, at.1 + dy as i32);
+            let inside = (clip.x as i32..clip.right() as i32).contains(&x)
+                && (clip.y as i32..clip.bottom() as i32).contains(&y);
+            if !inside {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((x as u16, y as u16)) {
                 let style = if is_bold { bold(color) } else { fg(color) };
                 cell.set_char(ch).set_style(style.bg(fx::BG.c()));
             }
@@ -1224,7 +1408,7 @@ fn split_chars(s: &str, n: usize) -> (&str, &str) {
     s.split_at(cut)
 }
 
-const HELP: [&str; 36] = [
+const HELP: [&str; 44] = [
     "tab / S-tab  focus next / previous panel",
     "z            full size focused panel, again",
     "             or esc to restore",
@@ -1235,6 +1419,10 @@ const HELP: [&str; 36] = [
     "Home End     (inspector when it has focus)",
     "[ ]          shorter / taller event stream",
     "< >          narrower / wider side column",
+    "o i          graph: zoom out to one-line",
+    "             nodes for every agent / zoom in",
+    "w a s d      zoomed out: pan up, left, down,",
+    "             right when not everything fits",
     "",
     "/            search the event stream:",
     "             agent type or text, ignoring",
@@ -1249,6 +1437,10 @@ const HELP: [&str; 36] = [
     "space        pause or resume replay or demo",
     ". ,          paused: step to next / previous",
     "             event (pauses a playing replay)",
+    "{ }          replay or demo: jump back /",
+    "             forward 1/20 of the session",
+    "x X          replay or demo: jump to next /",
+    "             previous error and its agent",
     "e            captions: explain each event",
     "+ / -        replay speed",
     "r            replay session from start",
@@ -1348,6 +1540,11 @@ mod tests {
         app.help = true;
         app.captions = true;
         for w in (1..220).step_by(7) {
+            // Every other width with the timeline (drawn when pausable).
+            app.pausable = w % 2 == 0;
+            // A footer notice: the live hint, or nothing ahead in the demo.
+            app.jump_error(1);
+            assert!(app.notice().is_some());
             for h in (1..70).step_by(3) {
                 for gantt in [false, true] {
                     app.gantt.on = gantt;
@@ -1355,6 +1552,380 @@ mod tests {
                 }
                 app.tick(1.0 / 30.0);
                 app.cost_view = !app.cost_view;
+            }
+        }
+        // Zoomed out and panned: the demo, then 40 agents, which need a
+        // canvas larger than the panel at most of these sizes.
+        for mut app in [busy_app(), crowded_app(40)] {
+            app.zoom(true);
+            let mut k = 0;
+            for w in (1..220).step_by(7) {
+                for h in (1..70).step_by(3) {
+                    zoom_state(&mut app, k);
+                    frame(&mut app, w, h);
+                    app.tick(1.0 / 30.0);
+                    frame(&mut app, w, h);
+                    k += 1;
+                }
+            }
+            assert!(k >= 12 * 15, "every zoom state ran");
+        }
+    }
+
+    /// Puts the graph in zoom state number `k`: zoomed out three times in
+    /// four, panned to a corner, by a step or not at all, with the selection
+    /// moving, and the graph full size now and then.
+    fn zoom_state(app: &mut App, k: usize) {
+        app.zoom(!k.is_multiple_of(4));
+        let far = i32::MAX;
+        let (dx, dy) = [
+            (0, 0),
+            (far, far),
+            (-far, -far),
+            (1, 0),
+            (0, -1),
+            (-far, far),
+        ][k % 6];
+        app.pan(dx, dy);
+        if k.is_multiple_of(3) {
+            app.select(if k.is_multiple_of(2) { 7 } else { -5 });
+        }
+        app.panes.focus = Panel::Graph;
+        app.panes.maximised = k % 5 == 4;
+        app.help = k % 7 == 6;
+    }
+
+    /// 30 subagents, all running, each with its own type name (`ag00` to
+    /// `ag29`) so a frame shows which ones are on screen.
+    fn swarm_app() -> App {
+        let mut app = App::new(Box::new(NoEvents), Mode::Replay, "swarm", "swarm");
+        for i in 0..30 {
+            let parent = match i % 5 {
+                4 => format!("a{}", i - 1),
+                _ => ROOT.to_string(),
+            };
+            let kind = Kind::Spawn {
+                id: format!("a{i}"),
+                parent,
+                agent_type: format!("ag{i:02}"),
+                label: format!("task {i}"),
+            };
+            apply(&mut app, i as i64, kind);
+        }
+        app
+    }
+
+    /// Issue #3: with 30 active subagents every agent can be put on screen.
+    /// `cargo test wide_swarm_frames -- --nocapture` prints the frames.
+    #[test]
+    fn wide_swarm_frames() {
+        for (w, h) in [(140, 40), (80, 24), (60, 18)] {
+            let mut app = swarm_app();
+            assert_eq!(app.world.running(), 30);
+            // Under about 21 rows the graph panel is too low to be drawn
+            // beside the stream: show it full size there (`z`).
+            app.panes.maximised = h < 21;
+            let settle = |app: &mut App| {
+                frame(app, w, h); // sizes the graph
+                for _ in 0..90 {
+                    app.tick(1.0 / 30.0);
+                }
+                frame(app, w, h)
+            };
+            let zoomed_in = settle(&mut app);
+            assert!(zoomed_in.contains("archived"), "{zoomed_in}");
+            assert!(!zoomed_in.contains("zoomed out"));
+            app.zoom(true);
+            let zoomed_out = settle(&mut app);
+            assert!(zoomed_out.contains("zoomed out"), "{zoomed_out}");
+            assert!(!zoomed_out.contains("archived"), "{zoomed_out}");
+            println!("--- {w}x{h} zoomed in\n{zoomed_in}");
+            println!("--- {w}x{h} zoomed out\n{zoomed_out}");
+
+            // The graph panel's top border, where the pan arrows show.
+            let title = |text: &str| text.lines().nth(1).unwrap_or("").to_string();
+            let on_screen = |text: &str| -> Vec<usize> {
+                (0..30)
+                    .filter(|i| text.contains(&format!("◆ ag{i:02} ")))
+                    .collect()
+            };
+            if (w, h) == (140, 40) {
+                assert_eq!(on_screen(&zoomed_out).len(), 30, "all fit at once");
+                assert!(!title(&zoomed_out).contains(" pan "), "nothing to pan to");
+            }
+            // Selecting any agent puts its node on screen.
+            app.select(-100);
+            for i in 0..30 {
+                app.select(1);
+                let text = settle(&mut app);
+                assert!(on_screen(&text).contains(&i), "{w}x{h} ag{i:02}:\n{text}");
+            }
+            // So does panning, without touching the selection.
+            let mut seen = std::collections::HashSet::new();
+            app.pan(-100, -100);
+            let corner = frame(&mut app, w, h);
+            for row in 0.. {
+                let mut col = 0;
+                loop {
+                    let text = frame(&mut app, w, h);
+                    seen.extend(on_screen(&text));
+                    let before = app.viewport();
+                    app.pan(1, 0);
+                    col += 1;
+                    if app.viewport() == before {
+                        break;
+                    }
+                }
+                let before = app.viewport().1;
+                app.pan(-100, 1);
+                if app.viewport().1 == before {
+                    if row + col > 1 {
+                        assert!(title(&corner).contains(" pan "), "{corner}");
+                        println!("--- {w}x{h} zoomed out, panned to the top left\n{corner}");
+                    }
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), 30, "{w}x{h}: panning misses agents");
+        }
+    }
+
+    /// A replay of the demo with `secs` seconds of script loaded.
+    fn replay_app(secs: usize) -> App {
+        let mut app = App::new(Box::new(DemoSource::new(3)), Mode::Replay, "demo", "demo");
+        app.paused = true;
+        for _ in 0..secs * 30 {
+            app.tick(1.0 / 30.0);
+        }
+        app
+    }
+
+    /// Column of the timeline head in a frame `h` rows tall without
+    /// captions: the timeline is the row above the footer.
+    fn head_col(text: &str, h: u16) -> Option<usize> {
+        let row = text.lines().nth(h as usize - 2)?;
+        row.chars()
+            .position(|c| c == TIMELINE_HEAD || c == TIMELINE_HEAD_ERROR)
+    }
+
+    #[test]
+    fn timeline_never_panics_at_any_size_or_position() {
+        let mut empty = App::new(Box::new(NoEvents), Mode::Replay, "none", "none");
+        let say = |ts: i64| Event {
+            ts,
+            kind: Kind::Text {
+                agent: ROOT.into(),
+                text: "hello".into(),
+            },
+        };
+        let mut one = App::new(
+            Box::new(Fixed(vec![say(5_000)])),
+            Mode::Replay,
+            "one",
+            "one",
+        );
+        one.pausable = true;
+        // Many events, one timestamp: a timeline of zero length.
+        let same = vec![say(7_000), say(7_000), say(7_000)];
+        let mut flat = App::new(Box::new(Fixed(same)), Mode::Replay, "flat", "flat");
+        flat.paused = true;
+        let mut replay = replay_app(30);
+        for (k, w) in (1..220).step_by(7).enumerate() {
+            // Start, end, and jumps, steps and error jumps in between.
+            match k % 7 {
+                0 => replay.seek(0),
+                1 => replay.seek(usize::MAX),
+                2 => replay.jump(-1),
+                3 => replay.step_back(),
+                4 => replay.jump_error(-1),
+                5 => replay.jump_error(1),
+                _ => replay.jump(1),
+            };
+            // The notice of an error jump, on an empty session too.
+            empty.jump_error(1);
+            one.jump_error(-1);
+            replay.captions = k % 2 == 0;
+            replay.help = k % 3 == 0;
+            replay.panes.maximised = k % 4 == 0;
+            for h in (1..70).step_by(3) {
+                frame(&mut empty, w, h);
+                frame(&mut one, w, h);
+                frame(&mut flat, w, h);
+                frame(&mut replay, w, h);
+                for app in [&mut empty, &mut one, &mut flat, &mut replay] {
+                    app.tick(1.0 / 30.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_shows_in_a_replay_and_its_head_follows_a_seek() {
+        for (w, h) in [(140, 40), (80, 24), (60, 16), (200, 60)] {
+            let mut app = replay_app(30);
+            frame(&mut app, w, h);
+            let start = frame(&mut app, w, h);
+            assert_eq!(head_col(&start, h), Some(7), "{w}x{h}:\n{start}");
+            assert!(start.contains("NEURAL TOPOLOGY") && start.contains("EVENT STREAM"));
+            let rows: Vec<&str> = start.lines().collect();
+            assert!(rows[h as usize - 2].starts_with(" 00:00 "), "{start}");
+
+            app.seek(usize::MAX);
+            let end = frame(&mut app, w, h);
+            let at_end = head_col(&end, h).expect("head at the end");
+            assert!(at_end > w as usize - 10, "{w}x{h}:\n{end}");
+
+            for _ in 0..8 {
+                app.jump(-1);
+            }
+            let mid = frame(&mut app, w, h);
+            let at_mid = head_col(&mid, h).expect("head in the middle");
+            assert!(at_mid > 7 && at_mid < at_end, "{w}x{h}:\n{mid}");
+        }
+        // A live session cannot seek, so it has no timeline.
+        let mut live = busy_app();
+        frame(&mut live, 140, 40);
+        assert_eq!(head_col(&frame(&mut live, 140, 40), 40), None);
+    }
+
+    /// The frame as cells, for tests that look at colour.
+    fn cells(app: &mut App, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    /// Columns of the timeline row (above the footer, captions off) drawn
+    /// in `color`.
+    fn timeline_cols(buf: &Buffer, h: u16, color: Rgb) -> Vec<u16> {
+        (0..buf.area.width)
+            .filter(|&x| buf[(x, h - 2)].fg == color.c())
+            .collect()
+    }
+
+    #[test]
+    fn error_jump_shows_in_the_footer_the_inspector_and_the_timeline() {
+        for (w, h) in [(140, 40), (60, 16), (200, 60)] {
+            let mut app = replay_app(40);
+            frame(&mut app, w, h);
+            // At the start every error is ahead: dim red marks only.
+            let start = cells(&mut app, w, h);
+            let ahead = timeline_cols(&start, h, fx::RED.scale(TIMELINE_AHEAD));
+            assert!(!ahead.is_empty(), "{w}x{h}: the demo has errors");
+            assert!(timeline_cols(&start, h, fx::RED).is_empty());
+            // The marks show without colour: the glyph is in the text, on
+            // exactly the columns that are red.
+            let row = frame(&mut app, w, h);
+            let row = row.lines().nth(h as usize - 2).unwrap();
+            let glyphs: Vec<u16> = row
+                .chars()
+                .enumerate()
+                .filter(|&(_, c)| c == TIMELINE_ERROR)
+                .map(|(i, _)| i as u16)
+                .collect();
+            assert_eq!(glyphs, ahead, "{w}x{h}:\n{row}");
+
+            assert!(app.jump_error(1));
+            app.tick(1.0 / 30.0);
+            let text = frame(&mut app, w, h);
+            let rows: Vec<&str> = text.lines().collect();
+            let footer = rows[h as usize - 1];
+            assert!(footer.starts_with(" error 1 of "), "{w}x{h}:\n{text}");
+            assert!(text.contains("PAUSED"), "{w}x{h}:\n{text}");
+            let head = head_col(&text, h).expect("timeline head") as u16;
+            assert!(head > 7, "{w}x{h}:\n{text}");
+            // The head stands on the error: it says so.
+            let row = text.lines().nth(h as usize - 2).unwrap();
+            assert_eq!(row.chars().nth(head as usize), Some(TIMELINE_HEAD_ERROR));
+            // The inspector is on the agent the error belongs to.
+            let agent = &app.world.agents[&app.world.order[app.selected]];
+            assert!(agent.errors > 0 || agent.status == Status::Failed);
+            if w >= SIDE_MIN_TERM_W {
+                assert!(text.contains("INSPECT"), "{w}x{h}:\n{text}");
+            }
+            // The first error is under the head now; the rest stay ahead.
+            let buf = cells(&mut app, w, h);
+            let still = timeline_cols(&buf, h, fx::RED.scale(TIMELINE_AHEAD));
+            assert!(still.iter().all(|&x| x > head), "{w}x{h}");
+            assert!(timeline_cols(&buf, h, fx::RED).iter().all(|&x| x < head));
+
+            // From the end every mark is bright, and there is nothing ahead.
+            app.seek(usize::MAX);
+            assert!(!app.jump_error(1));
+            let text = frame(&mut app, w, h);
+            let footer = text.lines().nth(h as usize - 1).unwrap();
+            assert!(footer.starts_with(" no error after this point"), "{text}");
+            let buf = cells(&mut app, w, h);
+            assert!(!timeline_cols(&buf, h, fx::RED).is_empty(), "{w}x{h}");
+            assert!(timeline_cols(&buf, h, fx::RED.scale(TIMELINE_AHEAD)).is_empty());
+        }
+        // A live session: the hint, and the usual keys after it.
+        let mut live = busy_app();
+        frame(&mut live, 140, 40);
+        live.jump_error(1);
+        let text = frame(&mut live, 140, 40);
+        let footer = text.lines().nth(39).unwrap();
+        assert!(footer.starts_with(" live session: r replays it"), "{text}");
+        assert!(footer.contains("│ ? help"), "{text}");
+    }
+
+    /// Frames for review: `cargo test error_frames -- --nocapture` prints a
+    /// replay after a jump to its first error, to its second, and at the end
+    /// of the session with nothing left to jump to.
+    #[test]
+    fn error_frames() {
+        for (w, h) in [(140, 40), (60, 16)] {
+            let mut app = replay_app(40);
+            frame(&mut app, w, h);
+            let mut shots = Vec::new();
+            for name in ["after x (first error)", "after x again (second error)"] {
+                assert!(app.jump_error(1));
+                for _ in 0..30 {
+                    app.tick(1.0 / 30.0);
+                }
+                shots.push((name, frame(&mut app, w, h)));
+            }
+            app.seek(usize::MAX);
+            app.jump_error(1);
+            for _ in 0..30 {
+                app.tick(1.0 / 30.0);
+            }
+            shots.push(("at the end, after x", frame(&mut app, w, h)));
+            for (name, f) in shots {
+                assert!(f.contains("error"), "{name}:\n{f}");
+                println!("--- {w}x{h} {name}\n{f}");
+            }
+        }
+    }
+
+    /// Frames for review: `cargo test timeline_frames -- --nocapture` prints
+    /// a replay at its start, after a seek into the middle and at its end.
+    #[test]
+    fn timeline_frames() {
+        for (w, h) in [(140, 40), (60, 16), (200, 60)] {
+            let mut app = replay_app(40);
+            frame(&mut app, w, h);
+            let mut shots = Vec::new();
+            for (name, jumps) in [("start", 0), ("after 12 jumps forward", 12)] {
+                for _ in 0..jumps {
+                    app.jump(1);
+                }
+                for _ in 0..60 {
+                    app.tick(1.0 / 30.0);
+                }
+                shots.push((name, frame(&mut app, w, h)));
+            }
+            for _ in 0..5 {
+                app.jump(-1);
+            }
+            app.captions = true;
+            for _ in 0..60 {
+                app.tick(1.0 / 30.0);
+            }
+            shots.push(("then 5 jumps back, captions on", frame(&mut app, w, h)));
+            for (name, f) in shots {
+                assert!(f.contains(TIMELINE_HEAD) || h < 17, "{name}:\n{f}");
+                println!("--- {w}x{h} {name}\n{f}");
             }
         }
     }
@@ -1396,6 +1967,14 @@ mod tests {
     impl crate::event::Source for NoEvents {
         fn poll(&mut self) -> Vec<Event> {
             Vec::new()
+        }
+    }
+
+    struct Fixed(Vec<Event>);
+
+    impl crate::event::Source for Fixed {
+        fn poll(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.0)
         }
     }
 
