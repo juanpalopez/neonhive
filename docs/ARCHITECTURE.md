@@ -234,9 +234,12 @@ The view model. It owns:
 
 - **Playback.** In live mode every event is applied as it arrives. In replay mode a virtual clock advances at the chosen speed and events are applied when the clock passes them. Gaps longer than one second of wall time are skipped.
 - **Stepping.** A paused replay steps forward one timestamp at a time until an event writes a stream line (`step_forward`). The app records, per applied event, whether it wrote one; stepping back (`step_back`) uses that record to find the previous stop and rebuilds the world from the start up to it without animation. `World::apply` is deterministic, so the rebuilt world equals the one played to that point. Stalls come from the clock, not from events, so before each event the rebuild sweeps health where playback would have (`World::sweep_stalls_until`): at each stall limit passed since the last event, or, when playback skips dead time, where it lands after the skip. A stall line can then differ from the played one only by when, within one frame, playback noticed it, or be missing in playback when an event arrived within that frame.
+- **Seeking.** `App::seek(target)` moves a replay to a position, counted in events applied: 0 is the start and the number of events loaded is the end. Forwards it applies the events in between without animation; backwards it rebuilds the world from the start, the same way a step back does, with the same health sweeps. Stepping back and `App::jump` (one twentieth of the session length in time, and never less than one timestamp) are built on it. The cost is linear in the events replayed and also grows with the number of running agents, because the stall sweep runs before every event and scans every agent. Measured on synthetic sessions in a release build, 300,000 events take about 236 ms with 1 running agent, 980 ms with 200 and 6.6 s with 2000; there are no checkpoints and the sweep is not optimised. The timeline bar reads `span`, `position_ts`, `timeline_col` and `density` (events per column, counted again only when events arrive or the width changes).
+- **Error jumps.** `App::jump_error(dir)` seeks to just after the next or previous error, pauses, selects the agent involved and stops following. An error is a `ToolError`, or a `Finish` that is not `ok` for an agent running at that point: the events for which `World::apply` writes an error or failure line. They are found by one pass over the events (`ErrorScan`), continued when events arrive, that tracks which ids are agents and which are running by the same rules as `World::apply`; tests compare the two on synthetic sessions, the demo and a few thousand seeded random sequences. Health flags are not stops: they come from the clock and from counters, a stall has no event to land on, and an error streak consists of tool errors. A jump that cannot move (no errors, none in that direction, a live session) leaves the state alone and sets a footer notice, which expires by the app clock. `X` goes back past the last error jumped to but still reaches an error the view merely stands just after (`last_jump`); notices that describe the position go when the cursor moves. The timeline draws the columns that hold an error as `▓` in red, and the head on one as `╋` (`App::error_cols`).
 - **Captions.** `caption::describe` turns the most recent event that wrote a stream line into plain words, from `Event` and agent names in the `World` only, so it needs nothing from an adapter and shows no more than the stream does.
 - **Visibility.** `choose_visible` picks which agents get a node: active ones first, then the most recently active, up to a cap derived from the panel size, plus any ancestors needed to draw edges.
 - **Layout.** `layout` places nodes radially (leaves on the rim, a node with a subtree part-way out), then `separate` pushes overlapping boxes apart in cell space.
+- **Zoom and pan.** Zoomed out (`App::zoom`), nodes are one row high and up to `ZOOM_NODES` agents get one. The layout then fills a canvas, the panel grown until it has a slot per node (`zoom_canvas`), and the panel shows the part of it at `App::viewport`. `App::pan` moves that view and clamps it to the canvas; each tick scrolls it the least needed to show the selected agent's node, unless the user panned by hand since the selection last changed. Zoomed in, the canvas is the panel and the view cannot move. `ui` draws nodes where `App::node_cell` puts them and clips them to the panel.
 - **Panes.** Focus, panel sizes, full size, scroll positions and the event-stream search (`Panes`). The stream scroll position is a line number (`World::log_seq` numbering), so it stays on the same line while new lines arrive and old ones are dropped. Keys are mapped to these in `main.rs` (`handle_key`), which tests drive without a terminal; `ui` only reads them and writes back what it measured.
 - **Animation.** Node positions ease toward their layout targets. New nodes start at their parent's position. Nodes that leave the visible set dissolve before removal.
 
@@ -249,6 +252,20 @@ Draws straight into the ratatui buffer. Edges and packet trails use a small
 braille canvas (2x4 dots per cell) so lines have sub-cell resolution. Node boxes
 are composed cell by cell, which is what lets the spawn and dissolve effects
 replace individual characters.
+
+The Gantt view that `t` shows in place of the graph is split along the pipeline.
+`src/gantt.rs` is its model: the view state (`GanttView`, kept in `App`: whether
+it is on, and the row scroll), the rows (`rows`: every agent followed by its
+subagents), selection stepping by row (`step`, which `App::select` uses, because
+rows are in tree order and the roster is in spawn order), each agent's run intervals
+(`runs`, from `Agent::pauses`, which `World` records when a finished agent acts
+again, keeping the longest 256 and counting the rest in `Agent::dropped_pauses`,
+which the view marks on the row), the peak, and the time axis (`Axis`). All are pure functions of `World` and
+the events applied so far (`App::applied`), on the world clock, so a replay draws the
+same chart every run; it imports nothing from `app` or `ui`. `Axis` cuts long
+stretches with no events down to one marked column, the idea playback uses for dead
+time, and lays the pieces between cuts out in whole columns, each piece at its own
+scale. `src/ui/gantt.rs`, a submodule of `ui`, draws it into the graph panel's area.
 
 `src/svg.rs` turns rendered buffers into SVG. For an animation it cuts every frame
 into runs of same-styled text and writes each run once for every unbroken stretch

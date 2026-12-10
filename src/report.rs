@@ -129,7 +129,7 @@ fn session_cost(w: &World) -> SessionCost {
 
 /// Dollars in JSON: rounded to 6 decimals (a millionth of a dollar), so
 /// float sums print as `0.0525`, not `0.052500000000000005`.
-fn usd_json(usd: Option<f64>) -> Option<f64> {
+pub(crate) fn usd_json(usd: Option<f64>) -> Option<f64> {
     usd.map(|u| (u * 1e6).round() / 1e6)
 }
 
@@ -199,8 +199,58 @@ fn failures(w: &World) -> Vec<&Agent> {
         .collect()
 }
 
+/// The session-level numbers of a report as values, for code that works on
+/// them instead of printing them (`neonhive compare`). Every field comes from
+/// the helper the Markdown and JSON renderers use, so the figures agree with
+/// `neonhive report` on the same session. Like a report, it holds no prompts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    pub title: String,
+    pub start_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub agents: usize,
+    pub tool_calls: u64,
+    pub errors: u64,
+    pub tokens: Tokens,
+    /// The report's token total: input + output + cache writes.
+    pub total_tokens: u64,
+    /// `None` when nothing could be priced.
+    pub cost_usd: Option<f64>,
+    /// `cost_usd` leaves out agents that could not be priced.
+    pub cost_lower_bound: bool,
+    pub unpriced_agents: usize,
+    /// Model ids the agents used, sorted, each once.
+    pub models: Vec<String>,
+}
+
+pub fn summary(w: &World) -> Summary {
+    let c = session_cost(w);
+    let mut models: Vec<String> = w
+        .agents
+        .values()
+        .flat_map(|a| a.by_model.iter().map(|(m, _)| m.clone()))
+        .filter(|m| !m.is_empty())
+        .collect();
+    models.sort();
+    models.dedup();
+    Summary {
+        title: name_max(&w.agents[ROOT], JSON_LABEL),
+        start_ms: start_ms(w),
+        duration_ms: session_duration_ms(w),
+        agents: tree(w).len(),
+        tool_calls: w.total_tools,
+        errors: errors(w),
+        tokens: total(w),
+        total_tokens: w.total_tokens(),
+        cost_usd: c.usd,
+        cost_lower_bound: c.lower_bound,
+        unpriced_agents: c.unpriced,
+        models,
+    }
+}
+
 /// Text that is safe inside a Markdown table cell or list item, on one line.
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::new();
     for c in clean(s, 200).chars() {
         if matches!(c, '|' | '\\' | '`' | '<' | '>' | '*' | '_' | '[' | ']') {

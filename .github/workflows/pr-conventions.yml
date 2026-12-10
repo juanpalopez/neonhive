@@ -1,9 +1,8 @@
 name: PR conventions
 
 # Branch names and commit subjects follow the same type list as the PR title
-# check in pr-title.yml. The title check stays in that file because it runs on
-# pull_request_target; these jobs read PR code and refs, so they use the plain
-# pull_request trigger with a read-only token.
+# check in pr-title.yml. Both files use the plain pull_request trigger with a
+# read-only token; these jobs also read PR code and refs.
 
 on:
   pull_request:
@@ -19,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       # The branch name never goes into the script text: it is passed through
@@ -40,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false

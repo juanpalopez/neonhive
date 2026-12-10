@@ -75,8 +75,11 @@ Tests do not show what the screen looks like. For any change to `ui`, `app` layo
 | `src/app.rs` | Playback clock, stepping, layout, animation state |
 | `src/caption.rs` | Plain-language captions for events (teaching mode) |
 | `src/ui.rs` | Rendering into the ratatui buffer |
+| `src/gantt.rs` | Gantt view model: view state, row order, selection stepping, run intervals, time axis with cut gaps (pure functions of `World`) |
+| `src/ui/gantt.rs` | Drawing of the Gantt view shown in place of the graph (part of `ui`) |
 | `src/picker.rs` | Session list screen |
-| `src/report.rs` | `neonhive report`: Markdown or JSON summary, never prompts |
+| `src/report.rs` | `neonhive report`: Markdown or JSON summary, never prompts; `Summary` holds its session-level numbers |
+| `src/compare.rs` | `neonhive compare`: two report summaries side by side with differences, pure |
 | `src/watch.rs` | `neonhive watch`: alert logic (`Watcher`, `Idle`), pure and clock-free |
 | `src/svg.rs` | SVG export |
 | `src/fx.rs`, `src/util.rs` | Palette and color math; text and time helpers |
