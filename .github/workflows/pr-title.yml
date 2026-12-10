@@ -2,9 +2,16 @@ name: PR title
 
 # Pull requests are squash-merged and the title becomes the commit message on
 # main, so the title must follow Conventional Commits.
+#
+# This runs on plain pull_request, not pull_request_target. GitHub blocks
+# pull_request_target on public repositories by default since 2026-12-02, and
+# this job needs nothing that trigger gives: it reads only the title, with a
+# read-only token, and never checks out code. The cost is that the workflow runs
+# from the pull request's own copy, like every other check here, so a change to
+# this file must be read by a human (see AGENTS.md).
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize]
 
 permissions:
