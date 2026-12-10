@@ -30,15 +30,23 @@ Each event carries a timestamp in Unix milliseconds. The top-level agent always
 has the id `main` (`event::ROOT`).
 
 **Audit.** Every `Tool` carries an `Audit`: what the call did on the machine, as
-an `Access` (`Read`, `Write`, `Execute`, `Network` or `Other`) and its targets
-(paths, a command line, a URL). Tool names differ between agent tools, so the
-adapter classifies its own calls and nothing after it looks at a tool name for
-this. A tool the adapter does not know, or a known one whose input lacks the
-expected field, is `Other` with no target. `Audit::new` is the only way to build
-one and it bounds what is kept: each target on one line and at most 160 chars, at
-most 16 targets per call, and a URL without its credentials, query and fragment.
-Adapters pass paths through `event::tidy_path`, which makes them relative to the
-session's working directory, or to `~`, when they are inside it.
+one or more `Access` kinds (`Read`, `Write`, `Execute`, `Network`), each with its
+targets (paths, a command line, a URL, a search query), or none for `Other`. Most
+calls have one kind; a shell script that applies a patch and does more is
+`Execute` and `Write` (`Audit::and`). Tool names differ between agent tools, so
+the adapter classifies its own calls and nothing after it looks at a tool name
+for this. A tool the adapter does not know, or a known one whose input lacks the
+expected field, is `Other` with no target. `Audit::new` (a fetch for `Network`)
+and `Audit::search` (a web search, target `search: <query>`) are the only ways
+to build one, and they bound what is kept: each target on one line without
+control characters and at most 160 chars, at most 16 targets per call, and a
+fetched URL through `event::strip_url` (cut at `?` or `#`, credentials up to the
+last `@` dropped, only the scheme for anything but `http` and `https`). With no
+target left the audit is `Other`. Targets keep wide characters as written; the
+UI replaces them for the cell width only when drawing. Adapters pass paths
+through `event::tidy_path`, which makes them relative to the session's first
+working directory, or to `~`, when they are inside it, and command text through
+`event::tidy_command`, which writes the home directory as `~`.
 
 ## Sources
 
@@ -72,7 +80,7 @@ How lines become events:
 - A new `agent-<id>.jsonl` file becomes a `Spawn`. The parent is whoever made the tool call named in the `.meta.json` file. This is how nested subagents get the right parent.
 - A background subagent finishes with a task notification in its parent's transcript, written as an attachment, as a queue operation, as a user turn that is the notification, or several of these at once; a foreground subagent finishes with a tool result. All become `Finish`. A notification only counts when it opens the text, so one quoted inside a file or command output does not.
 - Every `Tool` event carries a `key`: a stable 64-bit hash of the tool name and the full input JSON. The display `detail` is lossy (a basename, a truncated command), so health compares keys, never details.
-- Audit (`audit` in `claude.rs`): `Read`, `NotebookRead` and `LS` are reads of their path; `Grep` and `Glob` are reads of their `path`, or of `.` when they have none; `Write`, `Edit`, `MultiEdit` and `NotebookEdit` are writes; `Bash` executes its `command`; `WebFetch` is network use of its `url` and `WebSearch` of `search: <query>`. Everything else, MCP tools included, is `Other`. The working directory is the `cwd` of the latest line that has one.
+- Audit (`audit` in `claude.rs`): `Read`, `NotebookRead` and `LS` are reads of their path; `Grep` and `Glob` are reads of their `path`; with none, a `Glob` whose pattern is absolute reads the literal directory the pattern starts with, and otherwise the read is of `.` (a `Grep` pattern matches content, not paths); `Write`, `Edit`, `MultiEdit` and `NotebookEdit` are writes; `Bash` executes its `command`; `WebFetch` is network use of its `url` and `WebSearch` a search for its `query` (`Audit::search`). Everything else, MCP tools included, is `Other`. The working directory is the `cwd` of the first line that has one.
 - Token usage is repeated on every line of a multi-line model response, so it is counted once per response id.
 - Cache writes come as a combined count plus an optional 5-minute / 1-hour split (`cache_creation`). Both parts are deduplicated per response id like the rest. A line with no split counts as 5-minute; when the parts disagree with the combined count, the combined count wins and the 1-hour part is capped at it (`Tokens::split_cache_write`).
 - The token count shown for an agent is input + output + cache writes. Cache reads are tracked but left out of that number: a session re-reads the same cached context on every turn, so adding reads would count it once per turn. The inspector shows all four.
@@ -114,7 +122,7 @@ How records become events:
 | Code-mode `exec` call (a `custom_tool_call` whose input is a script) | Held back. The commands, patches and MCP calls the script makes arrive as `item_completed` items between the call and its output, and those are shown. A script with no such item is shown as `exec` when its output arrives, at the time of the call. |
 | `item_completed` `CommandExecution`, `FileChange`, `McpToolCall`, `DynamicToolCall`, `WebSearch`, `ImageView`, `ImageGeneration`, `Extension` (`web.search`, `image_gen.generation`), `CollabAgentToolCall` | `Tool`. A command whose `parsed_cmd` is a read, a search or a listing is shown as `read`, `search` or `list_files`, otherwise `shell`. An item whose id is a call already shown (a direct MCP call) adds no second `Tool`. |
 | Item `status` `failed` or `declined`, a non-zero `exit_code`, MCP `isError` or `error`, `success: false`, an extension `failure`; a script output starting `Script failed`; a legacy shell output whose `metadata.exit_code` is not zero | `ToolError` |
-| The same calls and items, for the audit | Shell calls (`shell`, `container.exec`, `local_shell`, `shell_command`, `exec_command`, `local_shell_call`) and `CommandExecution` items execute their command line; a `CommandExecution` whose `parsed_cmd` holds only reads, searches and listings is a read of those paths (`.` where none is given). A patch, through the shell or `apply_patch`, and a `FileChange` are writes of the files they name. `web_search_call`, `WebSearch` and the `web.search` extension are network use (`search: <query>`, or the URL of an `open_page`). `view_image` and `ImageView` are reads. A code-mode `exec` shown on its own executes its first line. MCP, dynamic and collaboration calls and everything else are `Other`. The working directory is the `cwd` of `session_meta` or the latest `turn_context`. |
+| The same calls and items, for the audit | Shell calls (`shell`, `container.exec`, `local_shell`, `shell_command`, `exec_command`, `local_shell_call`) and `CommandExecution` items execute their command line, with the home directory as `~`; a `CommandExecution` whose `parsed_cmd` holds only reads, searches and listings is a read of those paths (`.` where none is given). A shell call that is exactly `apply_patch` with its patch (an argument, a single-quoted string, or a heredoc that ends the script and, unquoted, substitutes no command) writes the files the patch names; a script that mentions `apply_patch` and does anything more executes its command line and writes those files too. The `apply_patch` tool and a `FileChange` are writes of the files they name, a rename's new name (`*** Move to:`, `move_path`) included. `web_search_call`, `WebSearch` and the `web.search` extension are searches (`Audit::search`), or a fetch of the URL of an `open_page`. `view_image` and `ImageView` are reads. A code-mode `exec` shown on its own is `Other`: its source is a script, and its first line can be text the agent wrote. MCP, dynamic and collaboration calls and everything else are `Other`. The working directory is the first `cwd` of `session_meta` or a `turn_context`. |
 | `event_msg` `token_count` | `Usage`, see below |
 | A rollout file whose `session_meta` names a parent thread | `Spawn` |
 | `event_msg` `task_complete` / `turn_aborted` in a subagent's file | `Finish` (`ok` true / false). The top-level agent waits for the human and never finishes. |
@@ -176,12 +184,14 @@ bounded log and running totals. It is tolerant of disorder:
 
 Each agent keeps an `AuditTrail` built from the `Audit` of its tool calls: one
 entry per distinct kind and target with a count and the time of the latest call,
-and a count of calls per kind. It holds at most 200 entries (`AUDIT_CAP`); a
-repeated target only raises its count, and when the trail is full the entry used
-longest ago is dropped and counted in `dropped`. So memory per agent is bounded
-(about 20 KB, 140 KB at worst) however long the session runs, and the call counts
-stay complete. The inspector and `neonhive report` read the trail; neither knows
-a tool name.
+and a count of calls per kind (a call with two kinds counts under both). It holds
+at most 50 entries of each kind (`AUDIT_CAP`), 200 in all, so one busy kind never
+pushes another out; a repeated target only raises its count, and when a kind is
+full its entry used longest ago is dropped and counted in `dropped`. So memory
+per agent is bounded (about 20 KB, 140 KB at worst) however long the session
+runs, and the call counts stay complete. The inspector and `neonhive report
+--audit` read the trail; neither knows a tool name. `neonhive report` without
+`--audit` leaves it out.
 
 Cost is derived, not stored: `Agent::cost` prices each entry of the agent's
 per-model token split with `pricing::cost`, and `World::cost_summary` and
