@@ -273,7 +273,8 @@ fn audit_markdown(rows: &[(&Agent, usize)], o: &mut String) {
         return;
     }
     o.push_str(&format!(
-        "Commands, paths and URLs as the agents issued them, each cut to {} characters. \
+        "Commands, paths and URLs as the agents issued them, each cut to {} characters \
+         (patch bodies are cut out of commands, URLs lose credentials and queries). \
          A command can contain a secret: read this section before sharing the report.\n",
         Audit::TARGET_MAX
     ));

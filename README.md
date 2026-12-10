@@ -210,23 +210,42 @@ counts under both kinds.
 
 The trail keeps at most 50 entries of each kind per agent (200 in all). When a
 kind is full, the entry used longest ago is dropped and `agents[].audit.dropped`
-counts it. The call counts per kind stay complete, but the count on each entry
-(how often it was used) is the count since that entry was last added: an entry
-that was dropped and used again starts over at 1.
+counts it. One tool call lists at most 16 targets of each kind (a patch can name
+hundreds of files); the distinct targets past that are not kept and are counted
+in `dropped` too, which Markdown reports as entries not kept. The call counts
+per kind stay complete, but the count on each entry (how many tool calls named
+it, once per call) is the count since that entry was last added: an entry that
+was dropped and used again starts over at 1.
 
 What the trail does to limit what it shows:
 
-- Each entry is one line of at most 160 characters; control characters are
-  removed.
-- A fetched URL is cut at the first `?` or `#` and loses everything up to the
-  last `@` before that (credentials), with or without a scheme. A URL whose
+- Each entry is one line of at most 160 characters; control characters and
+  invisible format characters (bidirectional controls, zero-width spaces, the
+  byte order mark and the like) are removed.
+- A fetched URL is cut at the first `?` or `#`, and credentials go: everything
+  up to the last `@` in the host part (the text before the first `/` or `\`).
+  When the host part is not a plausible `host` or `host:port`, everything up to
+  the last `@` anywhere goes instead. The path is kept as it is, `@` included,
+  so a token inside a path segment (`/reset/<token>`) is shown. A URL whose
   scheme is not `http` or `https` (`data:`, `file:` and the like) shows only the
   scheme. Search queries are kept as written.
 - Paths inside the session's first working directory are shown relative to it,
-  and the home directory is written `~` in paths and in command text. Only the
-  home directory as this machine spells it is found: not `$HOME` or a path
-  through a symlink, and not the home directory of another machine, so a session
-  recorded elsewhere and replayed here keeps its absolute paths.
+  and the home directory is written `~` in paths and in command text, wherever
+  it starts a path: after a space, a quote, `=` or `:`, after an option glued
+  to it (`-I/home/you/include`) and after `scheme://`. It is not found as `$HOME`,
+  through a symlink, glued to a word that is not an option (`cd/home/you`), or
+  as the home directory of another machine, so a session recorded elsewhere and
+  replayed here keeps its absolute paths. A home directory that is not an
+  absolute path is not looked for.
+- A shell script that applies a patch and also does something else is listed
+  as a command with each patch cut out and replaced by `…` (the patched files
+  are listed as written); the text before and after the patch stays. A patch
+  is found from `apply_patch` followed by a heredoc, or from its `*** Begin
+  Patch` or file lines; file content written any other way (`cat > .env <<EOF`,
+  `echo ... > file`) is part of the command and is shown. The part cut out can
+  hold a substitution the shell runs (`$(...)` in a heredoc whose delimiter is
+  not quoted); such a call is always listed as a command, ending in `…`, but
+  what the substitution runs is not shown.
 - Commands are not searched for secrets. A token passed as an argument or set in
   an inline environment variable appears as written, up to the 160-character cut.
 
