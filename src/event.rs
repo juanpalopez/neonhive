@@ -278,55 +278,88 @@ impl Part {
     }
 }
 
-/// A fetched URL as an audit trail shows it. Leading characters that are
-/// not letters or digits (a quote, `<`, an invisible space) go first, so
-/// they cannot hide a scheme. The text is cut at the first `?` or `#`
-/// (query and fragment, where tokens usually sit). A scheme other than
-/// `http` or `https` (`data:`, `file:`, `mailto:` and the like) is shown
-/// alone, since the rest of such a target can be a body or a local path. A
-/// `host:port` is not taken for a scheme.
+/// What [`strip_url`] shows in place of a URL, or of all but its scheme, when
+/// it is not sure what the URL is.
+pub const URL_NOT_SHOWN: &str = "…";
+
+/// A fetched URL as an audit trail shows it. It fails closed: when the text
+/// is not clearly a URL whose host can be read, it shows less and marks that
+/// with [`URL_NOT_SHOWN`]; it never guesses another host.
 ///
-/// Credentials are dropped from the authority (the text up to the first `/`
-/// or `\`): everything in it up to its last `@`. The path is kept as it is,
-/// `@` included (`/package/@types/node`). When the authority is not a
-/// plausible `host` or `host:digits` (as in `user:pass/x@host`, which
-/// parsers read differently), everything up to the last `@` anywhere is
-/// dropped instead, however malformed.
+/// Leading characters that are not letters or digits (a quote, `<`, an
+/// invisible space) go first, so they cannot hide a scheme.
+///
+/// - `http` and `https`: the authority is the text after `scheme:` and its
+///   slashes, up to the first `/`, `\`, `?` or `#`. Anything in it up to its
+///   last `@` is userinfo and goes. What is left must be a plausible host (see
+///   [`plausible_host`]), and no `@` may sit between a `?` or `#` and the
+///   first `/` or `\` (in `user:pa?ss@host` the host depends on who reads
+///   it). The URL is then shown as scheme, host and path, cut at the first
+///   `?` or `#`; otherwise as `scheme://…`, and nothing else of it.
+/// - Another scheme (`data:`, `file:`, `mailto:`) is shown alone, since the
+///   rest can be a body or a local path; but text with an `@` in it is read
+///   as having no scheme, so a `user:password@` never shows as a scheme.
+/// - No scheme: the same rule on the whole text (`host:8080/x`,
+///   `token:x-oauth-basic@github.com/o/r`), shown as host and path, or `…`.
+///
+/// The path is kept as it is, `@` included (`/package/@types/node`).
 pub fn strip_url(url: &str) -> String {
-    let base = url.trim().split(['?', '#']).next().unwrap_or("");
-    let base = base.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let scheme = base.split_once(':').filter(|(s, rest)| {
-        let mut cs = s.chars();
+    let s = url
+        .trim()
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '?' && c != '#');
+    if s.is_empty() {
+        return String::new();
+    }
+    // A scheme: a word before the first `:` that does not go on with a
+    // digit (`host:8080` is a port).
+    let scheme = s.split_once(':').filter(|(name, rest)| {
+        let mut cs = name.chars();
         cs.next().is_some_and(|c| c.is_ascii_alphabetic())
             && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
             && !rest.starts_with(|c: char| c.is_ascii_digit())
     });
-    let (prefix, rest) = match scheme {
-        Some((s, rest)) => {
-            if !s.eq_ignore_ascii_case("http") && !s.eq_ignore_ascii_case("https") {
-                return format!("{s}:");
+    match scheme {
+        Some((name, rest))
+            if name.eq_ignore_ascii_case("http") || name.eq_ignore_ascii_case("https") =>
+        {
+            let body = rest.trim_start_matches(['/', '\\']);
+            let slashes = &rest[..rest.len() - body.len()];
+            match host_and_path(body) {
+                Some((host, path)) => format!("{name}:{slashes}{host}{path}"),
+                None => format!("{name}://{URL_NOT_SHOWN}"),
             }
-            (format!("{s}:"), rest)
         }
-        None => (String::new(), base),
-    };
-    let body = rest.trim_start_matches(['/', '\\']);
-    let slashes = &rest[..rest.len() - body.len()];
-    let end = body.find(['/', '\\']).unwrap_or(body.len());
-    let (authority, path) = body.split_at(end);
-    let body = match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{host}{path}"),
-        None if plausible_host(authority) => body.to_string(),
-        None => body
-            .rsplit_once('@')
-            .map_or(body, |(_, host)| host)
-            .to_string(),
-    };
-    format!("{prefix}{slashes}{body}")
+        Some((name, _)) if !s.contains('@') => format!("{name}:"),
+        _ => match host_and_path(s) {
+            Some((host, path)) => format!("{host}{path}"),
+            None => URL_NOT_SHOWN.to_string(),
+        },
+    }
 }
 
-/// Whether `s` reads as `host` or `host:digits`: a name or IPv4 address
-/// (letters, digits, `-`, `.`, `_`), or an IPv6 address in brackets.
+/// The host (userinfo dropped) and the path of `body`, the text after a
+/// URL's scheme and slashes; `None` unless the host is certain. See
+/// [`strip_url`].
+fn host_and_path(body: &str) -> Option<(&str, &str)> {
+    let to_slash = body.find(['/', '\\']).unwrap_or(body.len());
+    let to_end = body.find(['/', '\\', '?', '#']).unwrap_or(body.len());
+    if body[to_end..to_slash].contains('@') {
+        return None;
+    }
+    let authority = &body[..to_end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if !plausible_host(host) {
+        return None;
+    }
+    let rest = &body[to_end..];
+    Some((host, &rest[..rest.find(['?', '#']).unwrap_or(rest.len())]))
+}
+
+/// Whether `s` reads as `host` or `host:port`: a name or IPv4 address
+/// (letters, digits, `-`, `.`, `_`), or an IPv6 address in brackets, with a
+/// port of at least one digit or none.
 fn plausible_host(s: &str) -> bool {
     let (host_ok, port) = match s.strip_prefix('[') {
         Some(v6) => match v6.split_once(']') {
@@ -349,7 +382,7 @@ fn plausible_host(s: &str) -> bool {
         && (port.is_empty()
             || port
                 .strip_prefix(':')
-                .is_some_and(|d| d.chars().all(|c| c.is_ascii_digit())))
+                .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())))
 }
 
 /// Whether `home` can be looked for in text: an absolute path other than
@@ -406,29 +439,36 @@ pub fn tidy_command(cmd: &str, home: &str) -> String {
 /// A path as an audit trail shows it: relative to the session's working
 /// directory when it is inside it, with `~` for the home directory otherwise.
 /// Shorter to read, and a report then does not carry the user's home path.
-/// `cwd` and `home` may be empty (unknown).
+/// `cwd` and `home` may be empty (unknown). Both `/` and `\` separate
+/// directories, so a drive-letter home (`C:\Users\you`) is found as
+/// [`tidy_command`] finds it, and keeps its separator (`~\x`).
 pub fn tidy_path(path: &str, cwd: &str, home: &str) -> String {
+    const SEP: [char; 2] = ['/', '\\'];
+    // The rest of `path` after `dir`, starting with a separator or empty.
     let under = |dir: &str| {
-        let dir = dir.trim_end_matches('/');
+        let dir = dir.trim_end_matches(SEP);
         (!dir.is_empty())
             .then(|| path.strip_prefix(dir))
             .flatten()
-            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-            .map(|rest| rest.trim_start_matches('/'))
+            .filter(|rest| rest.is_empty() || rest.starts_with(SEP))
     };
     if let Some(rest) = under(cwd) {
+        let rest = rest.trim_start_matches(SEP);
         return if rest.is_empty() {
             ".".into()
         } else {
             rest.to_string()
         };
     }
-    if !usable_home(home.trim_end_matches('/')) {
+    if !usable_home(home.trim_end_matches(SEP)) {
         return path.to_string();
     }
     match under(home) {
         Some("") => "~".into(),
-        Some(rest) => format!("~/{rest}"),
+        Some(rest) => {
+            let sep = &rest[..1];
+            format!("~{sep}{}", rest.trim_start_matches(SEP))
+        }
         None => path.to_string(),
     }
 }
@@ -549,19 +589,25 @@ mod tests {
             ("https:/example.com/a?token=SECRET2", "https:/example.com/a"),
             ("example.com#SECRET", "example.com"),
             ("user:123@example.com/x", "example.com/x"),
-            // Read as a scheme that is not http: shown alone, nothing leaks.
-            ("user:SECRET@example.com/x", "user:"),
+            // Userinfo without a scheme goes; it is never read as a scheme.
+            ("user:SECRET@example.com/x", "example.com/x"),
+            ("SECRETtok:x-oauth-basic@github.com/o/r", "github.com/o/r"),
+            ("//user:SECRET@host/x", "host/x"),
             ("example.com:8080/x?SECRET", "example.com:8080/x"),
-            // Credentials are everything up to the last `@` before `?`/`#`.
-            (
-                "https://user:p/SECRET@example.com/x",
-                "https://example.com/x",
-            ),
-            (
-                "https://user:SECRET\\x@example.com/y",
-                "https://example.com/y",
-            ),
+            // Credentials are everything up to the last `@` in the authority.
             ("https://a@b@example.com/x?y=@z", "https://example.com/x"),
+            // Unsure what the host is: the scheme and a mark, nothing else.
+            ("https://user:p/SECRET@example.com/x", "https://…"),
+            ("https://user:SECRET\\x@example.com/y", "https://…"),
+            ("https://user:Winter#SECRET@intranet.example/x", "https://…"),
+            ("https://user:pa?SECRET@host.example/x", "https://…"),
+            ("https://user:p@SECRET:w/rd@host.example/x", "https://…"),
+            ("https://example.com?a=@SECRET", "https://…"),
+            ("1https://u:SECRET@h.example/x", "…"),
+            ("user:pa?SECRET@host.example/x", "…"),
+            ("ftp://u:SECRET@h.example/x", "…"),
+            ("localhost:/x?SECRET", "localhost:"),
+            ("SECRET:@/x", "…"),
             ("HTTP://u:SECRET@Example.com", "HTTP://Example.com"),
             ("https://u:SECRET@[::1]:8080/x", "https://[::1]:8080/x"),
             (
@@ -571,20 +617,98 @@ mod tests {
             // Other schemes show only the scheme.
             ("data:text/plain,SECRETBODY", "data:"),
             ("file:///home/SECRET/x", "file:"),
-            ("mailto:SECRET@example.com", "mailto:"),
+            ("mailto:SECRET@example.com", "example.com"),
             ("javascript:alert('SECRET')", "javascript:"),
             // Junk before the scheme does not hide it.
             ("\u{200B}javascript:alert('SECRET')", "javascript:"),
             ("\"data:text/plain,SECRET", "data:"),
             ("<file:///home/SECRET>", "file:"),
             ("'https://u:SECRET@example.com/x'", "https://example.com/x'"),
-            // Nothing left is nothing.
-            ("?SECRET", ""),
+            // Nothing is nothing; only a query is not a URL.
+            ("?SECRET", "…"),
             ("", ""),
+            ("  <> ", ""),
         ] {
             assert_eq!(strip_url(url), want, "{url}");
             assert!(!strip_url(url).contains("SECRET"), "{url}");
         }
+    }
+
+    #[test]
+    fn strip_url_fails_closed_on_the_reviewed_inputs() {
+        for (url, want) in [
+            ("https://user:Winter#2024@intranet.example/x", "https://…"),
+            ("https://user:pa?ss@host.example/x", "https://…"),
+            ("https://user:p@ss:w/rd@host.example/x", "https://…"),
+            ("1https://u:SECRET@h.example/x", "…"),
+            ("abc123tok:x-oauth-basic@github.com/o/r", "github.com/o/r"),
+            ("//user:SECRET@host/x", "host/x"),
+        ] {
+            assert_eq!(strip_url(url), want, "{url}");
+        }
+    }
+
+    /// URLs built from parts, a secret in the userinfo, the query or the
+    /// fragment (and sometimes a `?`, `#`, `/` or `@` that makes the
+    /// authority unclear): the secret never shows, and the host shown is the
+    /// real one or none.
+    #[test]
+    fn generated_urls_never_show_a_secret_or_another_host() {
+        let schemes = ["https://", "http://", "HTTPS://", "https:/", "", "//"];
+        let userinfo = [
+            "",
+            "SECRET@",
+            "user:SECRET@",
+            "SECRET:x-oauth-basic@",
+            "a@SECRET@",
+            "user:x#SECRET@",
+            "user:x?SECRET@",
+            "SECRET#x@",
+            "SECRET?x@",
+            "user:SECRET/x@",
+            "user:SECRET\\x@",
+            "user:x@SECRET:w/x@",
+            "user:SECRET:@",
+        ];
+        let hosts = [
+            "example.com",
+            "example.com:8080",
+            "h.example",
+            "[::1]:8443",
+            "192.168.0.1",
+        ];
+        let paths = ["", "/", "/a/b", "/@types/node", "/a@b.txt", "/u:p@x"];
+        let queries = ["", "?token=SECRET", "?a=@SECRET", "?"];
+        let fragments = ["", "#SECRET", "#x@SECRET", "#"];
+        let mut n = 0;
+        for scheme in schemes {
+            for user in userinfo {
+                for host in hosts {
+                    for path in paths {
+                        for query in queries {
+                            for frag in fragments {
+                                let url = format!("{scheme}{user}{host}{path}{query}{frag}");
+                                let got = strip_url(&url);
+                                assert!(!got.contains("SECRET"), "{url} -> {got}");
+                                // As written, or not shown at all.
+                                let lead = scheme.trim_start_matches('/');
+                                let name = lead.split(':').next().unwrap_or("");
+                                let closed = [
+                                    URL_NOT_SHOWN.to_string(),
+                                    format!("{name}://{URL_NOT_SHOWN}"),
+                                ];
+                                let real = got.strip_prefix(lead).is_some_and(|r| {
+                                    r == host || r.starts_with(&format!("{host}/"))
+                                });
+                                assert!(closed.contains(&got) || real, "{url} -> {got}");
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n > 5_000);
     }
 
     #[test]
@@ -618,14 +742,15 @@ mod tests {
         ] {
             assert_eq!(strip_url(url), want, "{url}");
         }
-        // Not a plausible host: the last `@` anywhere still decides.
+        // Not a plausible host: no host is shown, neither the one before
+        // nor the one after a later `@`.
         for url in [
             "https://user:p/SECRET@example.com/x",
             "https://user:p\\SECRET@example.com/x",
             "https://[::1/SECRET@example.com/x",
             "https://us er/SECRET@example.com/x",
         ] {
-            assert_eq!(strip_url(url), "https://example.com/x", "{url}");
+            assert_eq!(strip_url(url), "https://…", "{url}");
         }
     }
 
@@ -756,6 +881,17 @@ mod tests {
         assert_eq!(t("/home/u/proj2/a.rs"), "~/proj2/a.rs");
         assert_eq!(t("/home/u"), "~");
         assert_eq!(t("/home/user2/a.rs"), "/home/user2/a.rs");
+        assert_eq!(t("/home/u//x"), "~/x");
+        // A drive-letter home, as `tidy_command` finds it.
+        let w = |p| tidy_path(p, "", "C:\\Users\\u");
+        assert_eq!(w("C:\\Users\\u\\x"), "~\\x");
+        assert_eq!(w("C:\\Users\\u"), "~");
+        assert_eq!(w("C:\\Users\\u2\\x"), "C:\\Users\\u2\\x");
+        assert_eq!(
+            tidy_command("type C:\\Users\\u\\x", "C:\\Users\\u"),
+            "type ~\\x"
+        );
+        assert_eq!(tidy_path("C:\\p\\src\\a.rs", "C:\\p", ""), "src\\a.rs");
         assert_eq!(t("src/a.rs"), "src/a.rs");
         assert_eq!(tidy_path("/a/b", "", ""), "/a/b");
         assert_eq!(tidy_path("/a/b", "/", ""), "/a/b");

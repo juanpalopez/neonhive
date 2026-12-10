@@ -72,23 +72,25 @@ pub fn one_line(s: &str, max: usize) -> String {
     out
 }
 
-/// Unicode format characters (general category Cf, Unicode 15.1): invisible
-/// or nearly so, they make two different texts look the same. The set
-/// includes the bidirectional controls that reorder the text around them
-/// (the "Trojan Source" set), zero-width spaces and joiners, the soft
-/// hyphen, the byte order mark and the tag characters.
+/// Unicode format characters (general category Cf, Unicode 15.1) that are
+/// invisible or nearly so and can hide or reorder text: the bidirectional
+/// controls (the "Trojan Source" set), the zero-width space, the soft
+/// hyphen, the byte order mark, the tag characters and the like. Not every
+/// Cf character: the zero-width joiner and non-joiner (U+200C, U+200D) and
+/// the visible Arabic signs (U+0600 to U+0605, U+06DD) are kept, because
+/// they change what a name is, and dropping them would make two different
+/// file names one.
 fn is_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
-            | '\u{0600}'..='\u{0605}'
             | '\u{061C}'
-            | '\u{06DD}'
             | '\u{070F}'
             | '\u{0890}'..='\u{0891}'
             | '\u{08E2}'
             | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{206F}'
@@ -275,6 +277,12 @@ mod tests {
             ),
             "ab"
         );
+        // Joiners and visible Arabic signs are part of a name: kept, so two
+        // different names stay different.
+        assert_eq!(one_line("a\u{200D}b\u{200C}c", 20), "a\u{200D}b\u{200C}c");
+        assert_eq!(one_line("\u{0600}1\u{06DD}2", 20), "\u{0600}1\u{06DD}2");
+        assert_ne!(one_line("ab\u{200D}.rs", 20), one_line("ab.rs", 20));
+        assert_eq!(one_line("x\u{200E}y\u{200F}z", 20), "xyz");
         assert_eq!(one_line("abcdefgh", 5), "abcd…");
         assert_eq!(one_line("anything", 0), "");
     }
