@@ -2,8 +2,14 @@ name: Release
 
 # Runs when a maintainer pushes a version tag (see docs/RELEASING.md). The
 # changelog is written by hand in the release pull request; this workflow only
-# checks it, tests the tagged commit, then publishes. It never pushes to main
-# and never opens pull requests.
+# checks it, tests the tagged commit, builds the binaries, then publishes. It
+# never pushes to main and never opens pull requests.
+#
+# Order: verify -> ci -> build (every target) -> draft release -> upload
+# binaries -> crates.io -> publish release. Each job starts only when the one
+# before it succeeded. Until crates.io nothing is public: the release is a
+# draft, so releases/latest/download/<archive> never points at a release
+# without its archives.
 
 on:
   push:
@@ -11,6 +17,15 @@ on:
 
 permissions:
   contents: read
+
+# One release run per tag at a time; a second run for the same tag waits
+# instead of racing the first. The name must differ from ci.yml's group, which
+# is "<workflow>-<ref>" = "Release-<ref>" when ci.yml is called from here, and
+# group names are case-insensitive, so "release-<ref>" would collide with it
+# and the two would wait on each other.
+concurrency:
+  group: release-tag-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -37,9 +52,14 @@ jobs:
     needs: verify
     uses: ./.github/workflows/ci.yml
 
+  # Waits for the builds: no release is created for a commit that does not
+  # build for every target. Creates the release as a draft: not public, not
+  # "latest", its assets not downloadable by users. "publish release" makes it
+  # public last. gh finds a draft by its tag (the REST lookup by tag skips
+  # drafts; gh falls back to listing releases).
   github-release:
-    name: github release
-    needs: ci
+    name: draft github release
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -59,16 +79,20 @@ jobs:
           # A suffix such as -rc.1 marks a pre-release.
           flags=()
           [[ "$version" == *-* ]] && flags+=(--prerelease)
-          # Re-running the workflow updates the notes instead of failing.
+          # A re-run finds the release and updates its notes, leaving its draft
+          # state alone (only "publish release" changes that).
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release edit "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
           else
-            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+            gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
           fi
 
+  # Runs only once the draft release holds every archive and SHA256SUMS: a
+  # crates.io version cannot be taken back, so it comes after every step that
+  # might still need a fix and a new tag.
   publish-crate:
     name: publish to crates.io
-    needs: ci
+    needs: upload-binaries
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -76,12 +100,153 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      # Skips with a notice when the secret is not set; tolerates a version
+      # Skips with a notice when the secret is not set (the job still
+      # succeeds, so the release is still published); tolerates a version
       # that is already published.
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: scripts/publish-crate.sh
 
-  # Prebuilt binaries are tracked in issue #6. Add a job here that needs: ci
-  # and uploads artifacts to the release with `gh release upload "$TAG"`.
+  # Prebuilt binaries, one archive per target. These jobs only build: they hold
+  # no write permission and hand the archive to "upload binaries" as a workflow
+  # artifact. The Linux targets are musl, so the binary is static and does not
+  # depend on the glibc version of the machine it runs on.
+  build:
+    name: build (${{ matrix.target }})
+    needs: ci
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-compiled on the arm64 runner; the smoke test runs under Rosetta.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      TAG: ${{ github.ref_name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+      # The binary must start, report the tagged version and draw a frame.
+      - name: Smoke test
+        run: |
+          bin="target/$TARGET/release/neonhive"
+          [[ "$TARGET" == *windows* ]] && bin+=.exe
+          if [[ "$TARGET" == x86_64-apple-darwin && "$(uname -m)" == arm64 ]] && ! arch -x86_64 /usr/bin/true 2> /dev/null; then
+            # A warning, not a notice: the release checklist in docs/RELEASING.md
+            # looks for it, because this binary ships without having been run.
+            echo "::warning title=Smoke test::Rosetta is not available on this runner; the ${TARGET} binary was built but NOT run, and ships untested."
+            exit 0
+          fi
+          got="$("$bin" --version)"
+          echo "$got"
+          if [[ "$got" != "neonhive ${TAG#v}" ]]; then
+            echo "::error title=Smoke test::Expected 'neonhive ${TAG#v}', got '${got}'."
+            exit 1
+          fi
+          "$bin" --demo --snapshot 5 --size 100x30 > /dev/null
+      - name: Package
+        run: scripts/package-release.sh "$TARGET" dist
+      # overwrite: "Re-run all jobs" replaces this target's artifact from an
+      # earlier attempt instead of failing on the existing name.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neonhive-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  # Attaches the archives and one SHA256SUMS file to the draft release.
+  # SHA256SUMS goes up last, so a release that has it has every archive. Once
+  # it is there the files are never replaced: builds are not reproducible, so
+  # a "Re-run all jobs" produces different bytes, and replacing them would
+  # break a Homebrew formula that pins the published checksums.
+  upload-binaries:
+    name: upload binaries
+    needs: github-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: neonhive-*
+          path: dist
+          merge-multiple: true
+      - name: Write checksums and upload
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # One name per entry of the build matrix.
+          archives=(
+            neonhive-aarch64-apple-darwin.tar.gz
+            neonhive-x86_64-apple-darwin.tar.gz
+            neonhive-x86_64-unknown-linux-musl.tar.gz
+            neonhive-aarch64-unknown-linux-musl.tar.gz
+            neonhive-x86_64-pc-windows-msvc.zip
+          )
+          missing=()
+          for archive in "${archives[@]}"; do
+            [[ -f "$archive" ]] || missing+=("$archive")
+          done
+          if [[ "${#missing[@]}" -ne 0 ]]; then
+            shopt -s nullglob
+            found=(*)
+            echo "::error title=Binaries::Missing archives for ${TAG}: ${missing[*]}. Found: ${found[*]}"
+            exit 1
+          fi
+          assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          if grep -qx SHA256SUMS <<< "$assets"; then
+            echo "::notice title=Binaries::The ${TAG} release already has SHA256SUMS, so its archives were uploaded by an earlier run. Kept them; the archives built in this run were not uploaded."
+            exit 0
+          fi
+          sha256sum "${archives[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          # The release has no SHA256SUMS yet, so it is a draft that no one
+          # can download from: replacing a partial upload is safe.
+          gh release upload "$TAG" "${archives[@]}" --clobber
+          gh release upload "$TAG" SHA256SUMS
+
+  # Last: makes the draft public. Only now does releases/latest/download
+  # resolve to this release (never for a pre-release, which GitHub does not
+  # mark as latest). A no-op on a release that is already public.
+  publish-release:
+    name: publish github release
+    needs: publish-crate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the draft release
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$TAG" --draft=false

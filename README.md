@@ -36,6 +36,8 @@ cargo install neonhive
 neonhive --demo
 ```
 
+No Rust toolchain? Prebuilt binaries and Homebrew are on the way; see [Install](#install).
+
 ## Features
 
 ### See the agents
@@ -63,7 +65,56 @@ neonhive --demo
 
 ## Install
 
-neonhive needs a [Rust toolchain](https://rustup.rs) (1.87 or newer).
+### Homebrew (macOS and Linux)
+
+Not available yet: this works once the `juanpalopez/homebrew-tap` repository is
+published, after the first release with prebuilt binaries.
+
+```sh
+brew install juanpalopez/tap/neonhive
+```
+
+### Prebuilt binaries
+
+Starting with the first [release](https://github.com/juanpalopez/neonhive/releases)
+after 0.1.0 (not yet cut; 0.1.0 has no binaries), every release carries a binary for
+each platform below, and a `SHA256SUMS` file. No Rust toolchain is needed. Until then,
+install [from source](#from-source).
+
+| Platform | Archive |
+| --- | --- |
+| macOS, Apple silicon | `neonhive-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `neonhive-x86_64-apple-darwin.tar.gz` |
+| Linux, x86_64 | `neonhive-x86_64-unknown-linux-musl.tar.gz` |
+| Linux, arm64 | `neonhive-aarch64-unknown-linux-musl.tar.gz` |
+| Windows, x86_64 | `neonhive-x86_64-pc-windows-msvc.zip` |
+
+The Linux binaries are statically linked, so they run on any distribution. To install
+the latest release, pick your archive and unpack the binary into a directory on your
+`PATH`:
+
+```sh
+archive=neonhive-x86_64-unknown-linux-musl
+curl -fsSL "https://github.com/juanpalopez/neonhive/releases/latest/download/$archive.tar.gz" | tar -xz
+sudo mkdir -p /usr/local/bin    # missing on a fresh Apple-silicon Mac, still on its PATH
+sudo install "$archive/neonhive" /usr/local/bin/
+```
+
+To check a download first, fetch `SHA256SUMS` from the same release and compare:
+
+```sh
+base=https://github.com/juanpalopez/neonhive/releases/latest/download
+curl -fsSLO "$base/$archive.tar.gz" -O "$base/SHA256SUMS"
+grep "$archive.tar.gz" SHA256SUMS | shasum -a 256 --check    # or sha256sum --check
+```
+
+The binaries are not signed. An archive downloaded with a browser on macOS is
+quarantined; `curl` and Homebrew do not set that flag. On Windows, unpack the zip and
+run `neonhive.exe` from a terminal.
+
+### From source
+
+Building needs a [Rust toolchain](https://rustup.rs) (1.87 or newer).
 
 ```sh
 # from crates.io
@@ -530,7 +581,7 @@ Planned work is tracked as issues on the [roadmap board](https://github.com/user
 - Audit trail: commands run and files touched, per agent
 - Zoom and pan for very wide swarms
 - Themes
-- Prebuilt binaries and Homebrew
+- Homebrew tap and the first release with prebuilt binaries (the release workflow builds them; see [Install](#install))
 
 ## FAQ
 
