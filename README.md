@@ -120,6 +120,18 @@ playing replay keeps playing from where it lands. Jumping forwards applies the
 events in between; jumping backwards rebuilds the session from its start like a
 step back does.
 
+To find out why a session went wrong, press `x` to jump to the next **error** and
+`X` to the previous one. An error is a failed tool call or a failed agent; each is
+its own stop. The view lands just after the error and pauses, the agent involved is
+selected so the inspector shows its prompt and last output (follow is switched off
+so it stays selected), and the event stream is at the point of the error (a health line may follow the error line, and a search filter may hide it). The footer says
+which error this is (`error 2 of 5: tool error in builder`), or why nothing moved:
+the session has no errors, there is none further in that direction, or the session
+is live (press `r` to replay it first). Columns of the timeline that hold an error
+are red and drawn as `▓`, and the position head on one is `╋`. Agents flagged as looping or stalled are not stops: a flag is an estimate,
+not an event of the session, and an error streak is made of failed tool calls that
+are stops already.
+
 Press `e`, or start with `--captions`, for a caption above the footer that explains
 the most recent event in plain words, for example "main spawned a subagent explorer
 to work on: Map auth module call graph", with a second line on what that means. A
@@ -374,6 +386,7 @@ it in public.
 | `space` | Pause or resume a replay; pauses the demo into a replay |
 | `.` `,` | Step to the next or previous event (pauses first); not in a live session |
 | `{` `}` | Jump backwards or forwards by one twentieth of the session; not in a live session |
+| `x` `X` | Jump to the next or previous error (failed tool call or failed agent), pause and select its agent; not in a live session |
 | `e` | Captions: explain the most recent event in plain words |
 | `+` `-` | Replay speed |
 | `r` | Replay the session from its start |
@@ -500,7 +513,6 @@ Planned work is tracked as issues on the [roadmap board](https://github.com/user
 
 - Adapters for more agent tools (Codex CLI is done; Gemini CLI and OpenCode are open)
 - Timeline view: which agents ran in parallel and where the time went
-- Jump-to-error in replays
 - Audit trail: commands run and files touched, per agent
 - Zoom and pan for very wide swarms
 - Themes
