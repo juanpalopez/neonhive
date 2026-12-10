@@ -13,6 +13,8 @@ pub const SPEEDS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
 pub const BORN_SECS: f64 = 0.6;
 pub const DYING_SECS: f64 = 0.6;
 const PACKET_SECS: f32 = 0.9;
+/// Distance, in slots, under which an easing node lands on its target.
+const SETTLE_EPS: f32 = 1e-4;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -632,6 +634,15 @@ impl App {
             }
             n.x += (tx - n.x) * ease;
             n.y += (ty - n.y) * ease;
+            // Easing only approaches the target. Slots sit on rounding ties,
+            // so a position a few ulps short can draw one cell away from the
+            // target, where the layout guarantees no overlap. Land on it.
+            if (tx - n.x).abs() < SETTLE_EPS {
+                n.x = tx;
+            }
+            if (ty - n.y).abs() < SETTLE_EPS {
+                n.y = ty;
+            }
         }
         let clock = self.clock;
         for (id, n) in &mut self.nodes {
@@ -1738,6 +1749,125 @@ mod tests {
         let (w, h) = (i32::from(app.view.0), i32::from(app.view.1));
         let (bw, bh) = (i32::from(app.box_w), i32::from(app.box_h));
         x >= 0 && y >= 0 && x + bw <= w && y + bh <= h
+    }
+
+    /// Parent index (None for the root) of agent `i` in the named shape.
+    fn parent_of(shape: usize, i: usize) -> Option<usize> {
+        match shape {
+            0 => None,
+            1 => (i > 0).then(|| (i - 1) / 2),
+            2 => (i - i / 10 * 10 > 0).then(|| i - 1),
+            _ => (i % 5 == 4).then(|| i - 1),
+        }
+    }
+
+    fn shaped(shape: usize, n: usize, view: (u16, u16), out: bool) -> App {
+        let mut app = App::new(Box::new(NoEvents), Mode::Replay, "root", "t");
+        for i in 0..n {
+            let parent = parent_of(shape, i).map_or(ROOT.to_string(), |p| format!("a{p}"));
+            spawn(&mut app.world, &format!("a{i}"), &parent, i as i64);
+        }
+        app.view = view;
+        if out {
+            app.zoom(true);
+        }
+        settle(&mut app);
+        app
+    }
+
+    /// Settle fast: a few big steps, then small ones, as real frames do, so
+    /// easing ends a few ulps short of the target as it does on screen.
+    fn settle(app: &mut App) {
+        for dt in [
+            0.5, 0.5, 0.3, 0.2, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1,
+        ] {
+            app.tick(dt);
+        }
+    }
+
+    const SIZES: [(u16, u16); 12] = [
+        (1, 1),
+        (10, 3),
+        (30, 8),
+        (31, 9),
+        (45, 10),
+        (58, 13),
+        (60, 18),
+        (78, 13),
+        (98, 19),
+        (98, 24),
+        (120, 30),
+        (158, 38),
+    ];
+
+    #[test]
+    fn settled_nodes_are_drawn_on_their_target_cells_and_apart() {
+        for out in [true, false] {
+            for shape in 0..4 {
+                for n in [30, 95, 96, 97, 300] {
+                    for view in SIZES {
+                        let app = shaped(shape, n, view, out);
+                        let space = app.graph_space();
+                        let (vx, vy) = app.viewport();
+                        let visible: Vec<String> = app
+                            .world
+                            .order
+                            .iter()
+                            .filter(|id| app.nodes.get(*id).is_some_and(|v| v.dying.is_none()))
+                            .cloned()
+                            .collect();
+                        let targets = layout(&app.world, &visible, &space);
+                        let mut cells = Vec::new();
+                        for id in &visible {
+                            let (tx, ty) = targets[id];
+                            let t = space.cell((tx * space.rx, ty * space.ry));
+                            let got = app.node_cell(id).unwrap();
+                            assert_eq!(got, (t.0 - vx, t.1 - vy), "{out} {shape} {n} {view:?}");
+                            cells.push(got);
+                        }
+                        let (bw, bh) = (i32::from(app.box_w), i32::from(app.box_h));
+                        for (i, a) in cells.iter().enumerate() {
+                            for b in &cells[i + 1..] {
+                                let apart = (a.0 - b.0).abs() >= bw || (a.1 - b.1).abs() >= bh;
+                                assert!(apart, "{out} {shape} {n} {view:?}: {a:?} {b:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_node_lies_inside_the_panel_after_settling() {
+        for out in [true, false] {
+            for shape in 0..4 {
+                for (n, view) in [(30, (31, 9)), (95, (31, 9)), (95, (98, 24)), (97, (60, 18))] {
+                    let mut app = shaped(shape, n, view, out);
+                    app.select(-1000);
+                    // Where every agent is drawn, a selection moves nothing. Past
+                    // that, the visible set changes and nodes must settle, so
+                    // give them time and sample.
+                    let (step, ticks) = if out && n <= ZOOM_NODES {
+                        (1, 1)
+                    } else {
+                        (9, 60)
+                    };
+                    for i in (0..app.world.order.len()).step_by(step) {
+                        app.select(i as i32 - app.selected as i32);
+                        if ticks > 1 {
+                            settle(&mut app);
+                        } else {
+                            app.tick(0.1);
+                        }
+                        let id = app.world.order[i].clone();
+                        if app.nodes.contains_key(&id) {
+                            assert!(in_view(&app, &id), "{out} {shape} {n} {view:?}: {id}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
