@@ -423,9 +423,10 @@ Press `t`, or start with `--gantt`, to swap the graph for a Gantt chart: one row
 agent, subagents under the agent that spawned them, and a bar from when each started
 to when it finished (or to the current replay position while it is still running).
 An agent that finished and was later resumed shows `╌` for the time it was stopped.
-The last 256 stops of an agent are kept; past that, the shortest go, are drawn and
+An agent keeps its 256 longest stops; past that the shortest are dropped, drawn and
 counted as running, and the row gets a `*` before its status glyph, explained in the
-legend, so that its bar and `RAN` are known to be too long.
+legend: its bar and `RAN` are longer than the time it really ran, and the peak may
+be too high.
 It shows whether subagents really ran in parallel, which one a parent waited for, and
 where the time went. The panel title gives the peak: the most subagents active at
 the same moment, where an idle subagent counts only up to its last activity and a

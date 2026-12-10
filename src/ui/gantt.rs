@@ -207,7 +207,7 @@ fn label(world: &World, row: &Row, selected: bool, ran: i64, width: usize) -> Ve
 /// is drawn and counted as running.
 const MERGED_GLYPH: char = '*';
 /// Leads the legend when a row has [`MERGED_GLYPH`].
-const MERGED_LEGEND: &str = " * some stops not kept: running time overstated ";
+const MERGED_LEGEND: &str = " * some stops not kept: running time overstated, peak may be too ";
 
 const LEGEND: &str = " █▶ running  ▓ done  ▒✖ failed  ░ idle  ╌ stopped, resumed later  \
 ▲ flagged  ≈ quiet time cut  ▎ under one column";
@@ -1205,7 +1205,7 @@ mod tests {
         assert!(line(&text, "└ type-a").contains("│ *"), "{text}");
         assert!(!line(&text, "└ type-b").contains("│ *"), "{text}");
         assert!(
-            text.contains("* some stops not kept: running time overstated"),
+            text.contains("* some stops not kept: running time overstated, peak may be too"),
             "{text}"
         );
         for (w, h) in [(60, 16), (200, 60), (30, 10)] {
