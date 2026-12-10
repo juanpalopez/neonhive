@@ -205,8 +205,7 @@ up to 10 entries of each kind per agent; JSON carries every kept entry in
 per kind in `agents[].audit.calls` (`read`, `write`, `execute`, `network`,
 `other`) and, for the session, in `audit.calls`. A web search is a `network`
 entry whose target is `search: ` followed by the query. A call that both ran a
-command and wrote files (a shell script that applies a patch and does more)
-counts under both kinds.
+command and wrote files (`cd src && apply_patch …`) counts under both kinds.
 
 The trail keeps at most 50 entries of each kind per agent (200 in all). When a
 kind is full, the entry used longest ago is dropped and `agents[].audit.dropped`
@@ -246,23 +245,26 @@ What the trail does to limit what it shows:
   as the home directory of another machine, so a session recorded elsewhere and
   replayed here keeps its absolute paths. A home directory that is not an
   absolute path is not looked for.
-- A shell script that applies a patch (`apply_patch` or `applypatch`) and
-  also does something else is listed as a command with each patch cut out and
-  replaced by `…` (the patched files are listed as written). For a heredoc
-  only the body lines are cut: the rest of the `<<'EOF'` line stays
-  (`apply_patch … && rm -rf build`), and so does everything after the closing
-  line. For a here-string (`<<<`) only its argument is cut; for a quoted
-  argument, from `*** Begin Patch` to a line that starts with `*** End Patch`.
-  When the end of a patch is not certain (an unclosed quote, a delimiter the
-  shell could expand, no closing line), everything from the patch on is cut
-  and the entry ends with `… (rest of script not shown)`: commands may be
-  missing from it. A script that only mentions patch lines or `apply_patch` in
-  a string or comment can have text cut the same way, always with a mark.
-  File content written any other way (`cat > .env <<EOF`, `echo ... > file`)
-  is part of the command and is shown. The part cut out can hold a
-  substitution the shell runs (`$(...)` in a heredoc whose delimiter is not
-  quoted); such a call is always listed as a command, but what the
-  substitution runs is not shown.
+- Patches are never shown among commands, by a whitelist rather than by
+  reading the shell. A Codex shell script that may hold a patch (it names
+  `apply_patch` or `applypatch`, holds a `*** Begin Patch` line, or feeds a
+  heredoc and holds a patch line) is shown only in one of two exact shapes:
+  `apply_patch <<'EOF'` (or `<<"EOF"`) with the patch on the next lines and a
+  line `EOF` that ends the script, or `apply_patch '<patch>'` with the patch in
+  one single-quoted argument. Either may start with `cd <dir> && `, and
+  `applypatch` works the same. In these shapes the patched files are listed as
+  written, and the command, when there is a `cd`, is listed with the patch as
+  `…` (`cd src && apply_patch …`). Every other such script is listed as a
+  command cut before the first patch tool name, `<<`, `*** ` or quote, ending
+  with `… (rest of script not shown)`, and no file write is taken from it.
+  The text before the cut is kept only when it is plain (no `\`, `$`,
+  backquote or character outside printable ASCII); otherwise the entry is the
+  mark alone. So a patch followed by another command (`… EOF` then `cargo
+  test`) shows the mark instead of `cargo test`: commands may be missing from
+  an entry with the mark, but never from one without it.
+- File content written to a file any other way (`cat > .env <<EOF`, `echo ... >
+  file`) is part of the command and is shown. The Claude Code adapter does not
+  cut patch text from `Bash` commands.
 - Commands are not searched for secrets. A token passed as an argument or set in
   an inline environment variable appears as written, up to the 160-character cut.
 

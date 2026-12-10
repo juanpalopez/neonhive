@@ -33,11 +33,15 @@ its scheme and `://…`. URL path segments are kept as they are, so a token insi
 a path is shown. The home directory is written `~` in paths and commands where
 it starts a path, but only as this machine spells it: `$HOME`, a path through a
 symlink, a path glued to a word that is not an option (`cd/home/you`) or a
-session recorded on another machine keep the real path. The patch body of a
-script that runs `apply_patch` and does more is cut from its command line and
-marked `…`; where the end of the patch is not certain, the rest of the script is
-cut too and the line ends with `… (rest of script not shown)`. File content
-written to a file any other way (`cat > .env <<EOF`, `echo` into a file) stays
+session recorded on another machine keep the real path. A Codex shell script
+that may hold a patch is shown only in two exact shapes (`apply_patch <<'EOF'`
+with the patch and a closing `EOF` that ends the script, or `apply_patch` with
+one single-quoted patch, either after optional `cd <dir> && `), with the patch
+as `…`; any other such script is cut before the first patch tool name, `<<`,
+`*** ` or quote and ends with `… (rest of script not shown)`, so no patch line
+is shown and commands after a patch are not either. The Claude Code adapter
+does not cut patch text from `Bash` commands. File content written to a file
+any other way (`cat > .env <<EOF`, `echo` into a file) stays
 in the command. A command line can still hold a secret or private text (a token
 passed as an argument, for example), and paths can name private files. The trail is left out unless you
 pass `--audit`; when you do, read the audit section before you share the report.
