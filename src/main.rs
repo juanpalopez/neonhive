@@ -2,6 +2,7 @@ mod app;
 mod caption;
 mod claude;
 mod codex;
+mod compare;
 mod demo;
 mod event;
 mod fx;
@@ -79,6 +80,9 @@ struct Args {
     /// Start with captions on: a plain-language line about each event.
     #[arg(long)]
     captions: bool,
+    /// Start with the graph zoomed out: one-line nodes, every agent.
+    #[arg(long)]
+    zoom_out: bool,
     /// Frame size for --snapshot.
     #[arg(long, default_value = "140x40", value_name = "WxH")]
     size: String,
@@ -95,6 +99,18 @@ enum Command {
         /// Session transcript (.jsonl, or a Codex .jsonl.zst). Defaults to the most
         /// recent session.
         session: Option<PathBuf>,
+        /// Print JSON instead of Markdown.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print two sessions side by side as Markdown or JSON, with the difference
+    /// (B minus A) in agents, tokens, estimated cost, duration, tool calls and
+    /// error rate. For the same task run with two prompts or two models.
+    Compare {
+        /// The session to compare from (.jsonl, or a Codex .jsonl.zst).
+        a: PathBuf,
+        /// The session to compare with A. It may come from another agent tool.
+        b: PathBuf,
         /// Print JSON instead of Markdown.
         #[arg(long)]
         json: bool,
@@ -160,6 +176,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(Command::Report { session, json }) = &args.command {
         return report(session.as_deref(), *json);
     }
+    if let Some(Command::Compare { a, b, json }) = &args.command {
+        return print(compare_text(a, b, *json, &all_sessions())?);
+    }
     let colorterm = std::env::var("COLORTERM").unwrap_or_default();
     fx::set_truecolor(
         args.svg.is_some()
@@ -214,6 +233,7 @@ fn open(path: &Path, info: Option<&SessionInfo>, args: &Args) -> App {
     };
     let mut app = App::new(source(path), mode, &project, &title);
     app.captions = args.captions;
+    app.zoom(args.zoom_out);
     app.speed_idx = SPEEDS
         .iter()
         .position(|s| *s >= args.speed)
@@ -231,22 +251,7 @@ fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
     // A one-shot read: the file is taken as complete, last line included.
     let read = |p: &Path| source(p).poll_to_end();
     let (path, info, events) = match session {
-        Some(p) => {
-            anyhow::ensure!(p.is_file(), "no such session file: {}", p.display());
-            let p = p.canonicalize()?;
-            let info = sessions.iter().find(|s| s.path == p);
-            let events = read(&p);
-            // An empty, unreadable or foreign file would otherwise print a
-            // report of nothing and look like a success.
-            anyhow::ensure!(
-                !events.is_empty(),
-                "no session events in {}: the file is empty, not a Claude Code or Codex \
-                 transcript, unreadable (a corrupt .zst, for example), or a session with \
-                 no prompt or reply yet",
-                p.display()
-            );
-            (p, info, events)
-        }
+        Some(p) => named_session(p, &sessions)?,
         None => {
             anyhow::ensure!(
                 !sessions.is_empty(),
@@ -271,21 +276,19 @@ fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
                 })?
         }
     };
-    let title = match info {
-        Some(s) if !s.title.is_empty() => format!("{} // {}", s.project, s.title),
-        Some(s) => s.project.clone(),
-        None => path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    };
+    let title = report_title(&path, info);
     let mut world = state::World::new(&title);
     report::load(&mut world, &events);
-    let mut text = if json {
+    let text = if json {
         report::json(&world)
     } else {
         report::markdown(&world)
     };
+    print(text)
+}
+
+/// Writes a report to stdout, ending in a newline.
+fn print(mut text: String) -> anyhow::Result<()> {
     if !text.ends_with('\n') {
         text.push('\n');
     }
@@ -294,6 +297,66 @@ fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+/// Reads a session file named on the command line in one go, with its entry
+/// in the session list when it has one. A file with no events is an error.
+fn named_session<'a>(
+    p: &Path,
+    sessions: &'a [SessionInfo],
+) -> anyhow::Result<(PathBuf, Option<&'a SessionInfo>, Vec<event::Event>)> {
+    anyhow::ensure!(p.is_file(), "no such session file: {}", p.display());
+    let p = p.canonicalize()?;
+    let info = sessions.iter().find(|s| s.path == p);
+    // A one-shot read: the file is taken as complete, last line included.
+    let events = source(&p).poll_to_end();
+    // An empty, unreadable or foreign file would otherwise print a
+    // report of nothing and look like a success.
+    anyhow::ensure!(
+        !events.is_empty(),
+        "no session events in {}: the file is empty, not a Claude Code or Codex \
+         transcript, unreadable (a corrupt .zst, for example), or a session with \
+         no prompt or reply yet",
+        p.display()
+    );
+    Ok((p, info, events))
+}
+
+/// The title a report gives a session: project and generated title from the
+/// session list, or the file name for a file that is not in it.
+fn report_title(path: &Path, info: Option<&SessionInfo>) -> String {
+    match info {
+        Some(s) if !s.title.is_empty() => format!("{} // {}", s.project, s.title),
+        Some(s) => s.project.clone(),
+        None => path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// The text of `neonhive compare A B`: each file is read and summarized the
+/// way `report` does it, by whichever adapter recognises it, then the two
+/// summaries are compared. Either file missing or without events is an error.
+/// `sessions` is the session list, which gives a listed file its title.
+fn compare_text(
+    a: &Path,
+    b: &Path,
+    json: bool,
+    sessions: &[SessionInfo],
+) -> anyhow::Result<String> {
+    let summary = |p: &Path| -> anyhow::Result<report::Summary> {
+        let (path, info, events) = named_session(p, sessions)?;
+        let mut world = state::World::new(&report_title(&path, info));
+        report::load(&mut world, &events);
+        Ok(report::summary(&world))
+    };
+    let (a, b) = (summary(a)?, summary(b)?);
+    Ok(if json {
+        compare::json(&a, &b)
+    } else {
+        compare::markdown(&a, &b)
+    })
 }
 
 /// Runs `neonhive watch` and returns the process exit code.
@@ -386,6 +449,7 @@ fn run(term: &mut DefaultTerminal, args: &Args) -> anyhow::Result<()> {
     if args.demo {
         let mut app = demo();
         app.captions = args.captions;
+        app.zoom(args.zoom_out);
         view(term, app)?;
         return Ok(());
     }
@@ -533,7 +597,26 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
         KeyCode::Char(',') => {
             app.step_back();
         }
+        KeyCode::Char('{') => {
+            app.jump(-1);
+        }
+        KeyCode::Char('}') => {
+            app.jump(1);
+        }
+        KeyCode::Char('x') => {
+            app.jump_error(1);
+        }
+        KeyCode::Char('X') => {
+            app.jump_error(-1);
+        }
         KeyCode::Char('e') => app.captions = !app.captions,
+        // Graph zoom and pan, whichever panel has focus.
+        KeyCode::Char('o') => app.zoom(true),
+        KeyCode::Char('i') => app.zoom(false),
+        KeyCode::Char('w') => app.pan(0, -1),
+        KeyCode::Char('s') => app.pan(0, 1),
+        KeyCode::Char('a') => app.pan(-1, 0),
+        KeyCode::Char('d') => app.pan(1, 0),
         KeyCode::Char('+' | '=') => {
             app.speed_idx = (app.speed_idx + 1).min(SPEEDS.len() - 1);
         }
@@ -603,6 +686,7 @@ fn snapshot(args: &Args, secs: f64) -> anyhow::Result<()> {
         open(path, None, args)
     };
     app.captions = args.captions;
+    app.zoom(args.zoom_out);
     if let Some(warning) = export_warning(args) {
         eprintln!("{warning}");
     }
@@ -1012,6 +1096,257 @@ mod tests {
         assert!(check_args(&args(&["--demo"])).is_ok());
     }
 
+    /// A scratch directory of synthetic session files, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("neonhive-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn file(&self, name: &str, lines: &[String]) -> PathBuf {
+            let path = self.0.join(name);
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A one-agent session in the first adapter's format: 2 tool calls, 1
+    /// failed, 2,000 input and 500 output tokens on a priced model, 60 s.
+    fn session_a(s: &Scratch) -> PathBuf {
+        let at = |sec: u32| format!("2026-01-01T00:{:02}:{:02}.000Z", sec / 60, sec % 60);
+        let reply = |sec: u32, id: &str, output: u32, content: &str| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"{}","message":{{"id":"{id}","model":"claude-opus-5-5","usage":{{"input_tokens":1000,"output_tokens":{output}}},"content":[{content}]}}}}"#,
+                at(sec)
+            )
+        };
+        let call = |id: &str| {
+            format!(
+                r#"{{"type":"tool_use","id":"{id}","name":"Read","input":{{"file_path":"/x/SECRET-PATH.rs"}}}}"#
+            )
+        };
+        s.file(
+            "first.jsonl",
+            &[
+                format!(
+                    r#"{{"type":"user","timestamp":"{}","message":{{"role":"user","content":"SECRET-PROMPT"}}}}"#,
+                    at(0)
+                ),
+                reply(10, "m1", 200, &format!("{},{}", call("t1"), call("t2"))),
+                format!(
+                    r#"{{"type":"user","timestamp":"{}","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","is_error":true}}]}}}}"#,
+                    at(20)
+                ),
+                reply(60, "m2", 300, r#"{"type":"text","text":"SECRET-TEXT"}"#),
+            ],
+        )
+    }
+
+    /// A one-agent session in the second adapter's format: 4 tool calls, 1
+    /// failed, 4,000 uncached and 1,000 cached input tokens and 700 output
+    /// tokens on a model with no price, 30 s.
+    fn session_b(s: &Scratch) -> PathBuf {
+        let env = |sec: u32, kind: &str, payload: &str| {
+            format!(
+                r#"{{"timestamp":"2026-01-01T00:00:{sec:02}.000Z","type":"{kind}","payload":{payload}}}"#
+            )
+        };
+        let item = |sec: u32, item: &str| {
+            env(
+                sec,
+                "event_msg",
+                &format!(
+                    r#"{{"type":"item_completed","thread_id":"t","turn_id":"u","item":{item}}}"#
+                ),
+            )
+        };
+        let run = |id: u32, exit: u32| {
+            let status = if exit == 0 { "completed" } else { "failed" };
+            item(
+                5,
+                &format!(
+                    r#"{{"type":"CommandExecution","id":"exec-{id}","command":["/bin/zsh","-lc","SECRET-COMMAND {id}"],"cwd":"/work","parsed_cmd":[{{"type":"unknown","cmd":"SECRET-COMMAND {id}"}}],"status":"{status}","exit_code":{exit}}}"#
+                ),
+            )
+        };
+        let usage = r#"{"input_tokens":5000,"cached_input_tokens":1000,"output_tokens":700,"reasoning_output_tokens":0,"total_tokens":5700}"#;
+        s.file(
+            "rollout-2026-01-01T00-00-00-t-root.jsonl",
+            &[
+                env(
+                    0,
+                    "session_meta",
+                    r#"{"id":"t-root","session_id":"s","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/work","source":"cli","thread_source":"user"}"#,
+                ),
+                env(0, "turn_context", r#"{"model":"no-such-model","cwd":"/work"}"#),
+                item(
+                    0,
+                    r#"{"type":"UserMessage","id":"m1","content":[{"type":"text","text":"SECRET-PROMPT","text_elements":[]}]}"#,
+                ),
+                run(1, 0),
+                run(2, 101),
+                run(3, 0),
+                run(4, 0),
+                env(
+                    30,
+                    "event_msg",
+                    &format!(
+                        r#"{{"type":"token_count","info":{{"total_token_usage":{usage},"last_token_usage":{usage}}}}}"#
+                    ),
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn compare_reads_two_files_written_by_different_tools() {
+        use serde_json::{json, Value};
+        let s = Scratch::new("compare");
+        let (a, b) = (session_a(&s), session_b(&s));
+        let text = compare_text(&a, &b, true, &[]).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["a"]["title"], "first");
+        assert_eq!(v["b"]["title"], "rollout-2026-01-01T00-00-00-t-root");
+        assert_eq!(v["a"]["models"], json!(["claude-opus-5-5"]));
+        let want = |key: &str, a: Value, b: Value, delta: Value, percent: Value| {
+            let m = &v["metrics"][key];
+            assert_eq!(
+                (&m["a"], &m["b"], &m["delta"], &m["percent"]),
+                (&a, &b, &delta, &percent),
+                "{key}"
+            );
+        };
+        want("agents", json!(1), json!(1), json!(0), json!(0.0));
+        want("tokens", json!(2500), json!(4700), json!(2200), json!(88.0));
+        want(
+            "input_tokens",
+            json!(2000),
+            json!(4000),
+            json!(2000),
+            json!(100.0),
+        );
+        want(
+            "output_tokens",
+            json!(500),
+            json!(700),
+            json!(200),
+            json!(40.0),
+        );
+        want(
+            "cache_read_tokens",
+            json!(0),
+            json!(1000),
+            json!(1000),
+            Value::Null,
+        );
+        // $4 and $20 per million input and output tokens; B has no price.
+        want(
+            "cost_usd",
+            json!(0.018),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        );
+        want(
+            "duration_ms",
+            json!(60_000),
+            json!(30_000),
+            json!(-30_000),
+            json!(-50.0),
+        );
+        want("tool_calls", json!(2), json!(4), json!(2), json!(100.0));
+        want("errors", json!(1), json!(1), json!(0), json!(0.0));
+        want(
+            "error_rate",
+            json!(0.5),
+            json!(0.25),
+            json!(-0.25),
+            json!(-50.0),
+        );
+
+        let md = compare_text(&a, &b, false, &[]).unwrap();
+        assert!(
+            md.contains("| Tokens | 2500 | 4700 | +2200 | +88.0% |\n"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| Estimated cost | ~$0.02 | - | - | - |\n"),
+            "{md}"
+        );
+        assert!(md.contains("B has 1 agent on a model with no known price"));
+        for out in [text, md] {
+            assert!(!out.contains("SECRET"), "{out}");
+        }
+    }
+
+    #[test]
+    fn compare_of_a_session_with_itself_is_all_zero() {
+        let s = Scratch::new("compare-same");
+        let a = session_a(&s);
+        let text = compare_text(&a, &a, true, &[]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for (key, m) in v["metrics"].as_object().unwrap() {
+            assert_eq!(m["delta"].as_f64(), Some(0.0), "{key}");
+            assert_eq!(m["percent"].as_f64(), Some(0.0), "{key}");
+        }
+    }
+
+    #[test]
+    fn compare_refuses_empty_missing_and_foreign_files() {
+        let s = Scratch::new("compare-bad");
+        let good = session_a(&s);
+        let empty = s.file("empty.jsonl", &[]);
+        let foreign = s.file("notes.jsonl", &["not a transcript".to_string()]);
+        let missing = s.0.join("gone.jsonl");
+        // Either side: the error names the file that is at fault.
+        for bad in [&empty, &foreign] {
+            for (a, b) in [(bad, &good), (&good, bad)] {
+                let e = compare_text(a, b, false, &[]).unwrap_err().to_string();
+                assert!(e.contains("no session events in"), "{e}");
+                let name = bad.file_name().unwrap().to_string_lossy();
+                assert!(e.contains(name.as_ref()), "{e}");
+            }
+        }
+        // Missing, as either argument.
+        for (a, b) in [(&good, &missing), (&missing, &good)] {
+            let e = compare_text(a, b, true, &[]).unwrap_err().to_string();
+            assert!(
+                e.contains("no such session file") && e.contains("gone.jsonl"),
+                "{e}"
+            );
+        }
+        assert!(
+            compare_text(&s.0, &good, false, &[]).is_err(),
+            "a directory"
+        );
+    }
+
+    #[test]
+    fn compare_needs_two_sessions() {
+        let parse = |line: &[&str]| {
+            Args::try_parse_from(std::iter::once("neonhive").chain(line.iter().copied()))
+        };
+        assert!(parse(&["compare"]).is_err());
+        assert!(parse(&["compare", "a.jsonl"]).is_err());
+        assert!(parse(&["compare", "a.jsonl", "b.jsonl", "c.jsonl"]).is_err());
+        let ok = parse(&["compare", "a.jsonl", "b.jsonl", "--json"]);
+        assert!(matches!(
+            ok.map(|a| a.command),
+            Ok(Some(Command::Compare { json: true, .. }))
+        ));
+    }
+
     #[test]
     fn step_and_caption_keys() {
         let mut app = App::new(
@@ -1040,6 +1375,69 @@ mod tests {
     }
 
     #[test]
+    fn brace_keys_jump_through_a_replay() {
+        let mut app = App::new(
+            Box::new(demo::DemoSource::new(3)),
+            Mode::Replay,
+            "demo",
+            "demo",
+        );
+        for _ in 0..300 {
+            app.tick(1.0 / 30.0);
+        }
+        let at = app.applied().len();
+        assert!(at > 0);
+        press(&mut app, KeyCode::Char('{'));
+        let back = app.applied().len();
+        assert!(back < at);
+        assert!(!app.paused, "a jump does not pause");
+        press(&mut app, KeyCode::Char('}'));
+        assert!(app.applied().len() > back);
+        // The resize keys next to them are untouched.
+        let h = app.panes.stream_h;
+        press(&mut app, KeyCode::Char(']'));
+        assert_ne!(app.panes.stream_h, h);
+        // While typing a search they are just characters.
+        let at = app.applied().len();
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "{}");
+        assert_eq!(app.panes.query, "{}");
+        assert_eq!(app.applied().len(), at);
+    }
+
+    #[test]
+    fn error_keys_jump_between_errors() {
+        let mut app = App::new(
+            Box::new(demo::DemoSource::new(3)),
+            Mode::Replay,
+            "demo",
+            "demo",
+        );
+        for _ in 0..1200 {
+            app.tick(1.0 / 30.0);
+        }
+        // Back from wherever playback got to, then forwards again.
+        let at = app.applied().len();
+        press(&mut app, KeyCode::Char('X'));
+        let first = app.applied().len();
+        assert!(first < at && app.paused && !app.follow);
+        assert!(matches!(
+            app.applied().last().map(|e| &e.kind),
+            Some(event::Kind::ToolError { .. } | event::Kind::Finish { ok: false, .. })
+        ));
+        assert!(app.notice().is_some_and(|n| n.starts_with("error ")));
+        press(&mut app, KeyCode::Char('X'));
+        assert!(app.applied().len() < first, "an earlier error");
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.applied().len(), first);
+        // While typing a search they are just characters.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "xX");
+        assert_eq!(app.panes.query, "xX");
+        assert_eq!(app.applied().len(), first);
+    }
+
+    #[test]
     fn resize_keys_stay_within_bounds() {
         let mut app = demo_app();
         app.panes.term = (140, 40);
@@ -1057,5 +1455,52 @@ mod tests {
         assert_eq!(app.panes.side_w, app::SIDE_MIN_W);
         press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.panes.stream_h, Some(app::STREAM_MIN_H + 1));
+    }
+
+    #[test]
+    fn zoom_and_pan_keys() {
+        let mut app = demo_app();
+        // A graph panel too small for the demo's agents as one-line nodes.
+        app.view = (30, 8);
+        let speed = app.speed_idx;
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.zoomed_out);
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.zoomed_out, "o zooms out, it does not toggle");
+        for _ in 0..60 {
+            app.tick(1.0 / 30.0);
+        }
+        let (cw, ch) = app.canvas();
+        assert!(cw > 30 && ch > 8, "canvas {cw}x{ch}");
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Char('a'));
+            press(&mut app, KeyCode::Char('w'));
+        }
+        assert_eq!(app.viewport(), (0, 0));
+        assert!(!app.follow, "panning stops following");
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.viewport(), (7, 0));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.viewport(), (7, 2));
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Char('d'));
+            press(&mut app, KeyCode::Char('s'));
+        }
+        assert_eq!(app.viewport(), (i32::from(cw) - 30, i32::from(ch) - 8));
+        press(&mut app, KeyCode::Char('i'));
+        assert!(!app.zoomed_out);
+        assert_eq!(app.viewport(), (0, 0));
+        assert_eq!(app.speed_idx, speed, "zoom keys leave the speed alone");
+        // The query line still takes these letters.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "wasdio");
+        assert_eq!(app.panes.query, "wasdio");
+        assert!(!app.zoomed_out);
+    }
+
+    #[test]
+    fn zoom_out_flag_parses() {
+        assert!(args(&["--demo", "--zoom-out"]).zoom_out);
+        assert!(!args(&["--demo"]).zoom_out);
     }
 }
