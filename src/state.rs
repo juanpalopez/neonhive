@@ -88,16 +88,19 @@ pub struct AuditEntry {
 /// fetched, as classified by the source adapter. Bounded: at most
 /// [`AUDIT_CAP`] distinct entries of each kind are kept, a repeated target
 /// only raises a count, and when a kind is full its entry used longest ago
-/// is dropped (and counted in `dropped`). Call counts per kind are always
-/// complete; a call that did two kinds of thing (a command that also
-/// patched files) counts under both.
+/// is dropped (and counted in `dropped`). Targets one call named past
+/// [`Audit::TARGETS_MAX`] are never kept and are counted in `dropped` too.
+/// Call counts per kind are always complete; a call that did two kinds of
+/// thing (a command that also patched files) counts under both, and a call
+/// raises the count of each of its targets once.
 #[derive(Debug, Default)]
 pub struct AuditTrail {
     /// Least recently used first.
     entries: VecDeque<AuditEntry>,
     /// Tool calls by kind, indexed by [`Access::index`].
     calls: [u64; 5],
-    /// Entries dropped to stay within [`AUDIT_CAP`].
+    /// Entries dropped to stay within [`AUDIT_CAP`], plus targets left out
+    /// past [`Audit::TARGETS_MAX`] in one call.
     pub dropped: u64,
 }
 
@@ -116,6 +119,7 @@ impl AuditTrail {
             let n = &mut self.calls[Access::Other.index()];
             *n = n.saturating_add(1);
         }
+        self.dropped = self.dropped.saturating_add(audit.cut());
     }
 
     fn note(&mut self, access: Access, target: &str, ts: i64) {
@@ -842,6 +846,39 @@ mod tests {
         assert_eq!(t.calls(Access::Write), 1);
         assert_eq!(t.calls(Access::Other), 0);
         assert_eq!(t.recent().count(), 2);
+    }
+
+    fn tool_with(audit: Audit) -> Kind {
+        Kind::Tool {
+            agent: ROOT.into(),
+            tool: "t".into(),
+            detail: String::new(),
+            key: 0,
+            audit,
+        }
+    }
+
+    #[test]
+    fn one_call_counts_each_target_once() {
+        let mut w = World::new("proj");
+        // A patch naming a.rs in two hunks, or moving it onto itself.
+        let audit = Audit::new(Access::Write, ["a.rs", "a.rs", "b.rs"])
+            .and(Audit::new(Access::Write, ["a.rs"]));
+        w.apply(&ev(1, tool_with(audit)), false);
+        let t = &w.agents[ROOT].audit;
+        let counts: Vec<_> = t.recent().map(|e| (e.target.as_str(), e.count)).collect();
+        assert_eq!(counts, [("b.rs", 1), ("a.rs", 1)]);
+        assert_eq!(t.calls(Access::Write), 1);
+    }
+
+    #[test]
+    fn targets_past_the_per_call_limit_are_counted_as_dropped() {
+        let mut w = World::new("proj");
+        let files: Vec<String> = (0..40).map(|i| format!("f{i}.rs")).collect();
+        w.apply(&ev(1, tool_with(Audit::new(Access::Write, &files))), false);
+        let t = &w.agents[ROOT].audit;
+        assert_eq!(t.of(Access::Write).count(), Audit::TARGETS_MAX);
+        assert_eq!(t.dropped, 40 - Audit::TARGETS_MAX as u64);
     }
 
     fn usage(agent: &str, model: &str, input: u64, cache_read: u64) -> Kind {

@@ -315,9 +315,10 @@ fn audit_markdown(rows: &[(&Agent, usize)], o: &mut String) {
         }
         if a.audit.dropped > 0 {
             o.push_str(&format!(
-                "- {} not kept (only the {} most recent of each kind are)\n",
-                plural(a.audit.dropped as usize, "older entry", "older entries"),
-                crate::state::AUDIT_CAP
+                "- {} not kept (each kind keeps the {} most recent, and one tool call lists at most {} targets)\n",
+                plural(a.audit.dropped as usize, "entry", "entries"),
+                crate::state::AUDIT_CAP,
+                Audit::TARGETS_MAX
             ));
         }
     }
@@ -688,7 +689,7 @@ mod tests {
         assert!(md.contains(&format!("({n} calls)")), "{md}");
         let more = crate::state::AUDIT_CAP - MD_AUDIT;
         assert!(md.contains(&format!("  - … and {more} more\n")), "{md}");
-        assert!(md.contains("- 5 older entries not kept"), "{md}");
+        assert!(md.contains("- 5 entries not kept"), "{md}");
         // The reads never push the command out.
         assert!(
             md.contains("- **Commands run** (1 call)\n  - `make`\n"),
@@ -696,6 +697,24 @@ mod tests {
         );
         let empty = markdown_with(&World::new("p"), true);
         assert!(empty.contains("No tool calls recorded."), "{empty}");
+    }
+
+    #[test]
+    fn files_past_the_per_call_limit_are_reported_missing() {
+        let mut w = World::new("proj");
+        let files: Vec<String> = (0..40).map(|i| format!("f{i}.rs")).collect();
+        let kind = Kind::Tool {
+            agent: ROOT.into(),
+            tool: "t".into(),
+            detail: String::new(),
+            key: 0,
+            audit: Audit::new(Access::Write, &files),
+        };
+        load(&mut w, &[ev(1, kind)]);
+        let md = markdown_with(&w, true);
+        assert!(md.contains("- 24 entries not kept"), "{md}");
+        let v: Value = serde_json::from_str(&json_with(&w, true)).unwrap();
+        assert_eq!(v["agents"][0]["audit"]["dropped"], 24);
     }
 
     #[test]

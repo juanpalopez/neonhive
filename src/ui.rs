@@ -983,7 +983,7 @@ fn audit_lines(a: &Agent, width: usize, full: bool) -> Vec<Line<'static>> {
         lines.push(Line::from(Span::styled(more, fg(fx::DIM))));
     }
     if full && trail.dropped > 0 {
-        let gone = format!("{} older entries not kept", fmt_tokens(trail.dropped));
+        let gone = format!("{} entries not kept", fmt_tokens(trail.dropped));
         lines.push(Line::from(Span::styled(gone, fg(fx::DIM))));
     }
     lines
@@ -1431,7 +1431,7 @@ mod tests {
         // Full size, scrolled to the end: the oldest entry kept, and a note
         // that older ones are gone.
         let text = frame(&mut app, 100, 30);
-        for part in ["R f4.rs", "4 older entries not kept"] {
+        for part in ["R f4.rs", "4 entries not kept"] {
             assert!(text.contains(part), "missing {part}: {text}");
         }
         assert!(!text.contains("f3.rs"), "{text}");

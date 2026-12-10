@@ -36,7 +36,8 @@ pub fn clean(s: &str, max: usize) -> String {
 
 /// Like [`clean`] but keeps every printable character as it is, wide ones
 /// included: whitespace and control characters become one space, Unicode
-/// bidirectional controls are dropped, and the text is cut to `max` chars
+/// format characters (bidirectional controls, zero-width spaces and the
+/// like) are dropped, and the text is cut to `max` chars
 /// with an ellipsis. For text that is stored and compared; whatever draws it
 /// in a terminal still passes it through [`clean`] for the cell width.
 pub fn one_line(s: &str, max: usize) -> String {
@@ -47,7 +48,7 @@ pub fn one_line(s: &str, max: usize) -> String {
     let mut n = 0;
     let mut last_space = true;
     for ch in s.chars() {
-        if is_bidi_control(ch) {
+        if is_format_char(ch) {
             continue;
         }
         let c = if ch.is_whitespace() || ch.is_control() {
@@ -71,12 +72,35 @@ pub fn one_line(s: &str, max: usize) -> String {
     out
 }
 
-/// Characters that reorder the text around them when displayed (the
-/// "Trojan Source" set), so what is shown is not what is stored.
-fn is_bidi_control(c: char) -> bool {
+/// Unicode format characters (general category Cf, Unicode 15.1): invisible
+/// or nearly so, they make two different texts look the same. The set
+/// includes the bidirectional controls that reorder the text around them
+/// (the "Trojan Source" set), zero-width spaces and joiners, the soft
+/// hyphen, the byte order mark and the tag characters.
+fn is_format_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
@@ -244,6 +268,13 @@ mod tests {
         assert_eq!(one_line("src/日本.rs", 20), "src/日本.rs");
         assert_eq!(one_line("a\x1b[2J\u{9b}b\n\tc\u{7f}", 20), "a [2J b c");
         assert_eq!(one_line("x\u{202E}y\u{2066}z", 20), "xyz");
+        assert_eq!(
+            one_line(
+                "a\u{200B}\u{FEFF}\u{00AD}\u{206A}\u{180E}\u{FFF9}\u{E0001}b",
+                20
+            ),
+            "ab"
+        );
         assert_eq!(one_line("abcdefgh", 5), "abcd…");
         assert_eq!(one_line("anything", 0), "");
     }
