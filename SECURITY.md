@@ -26,16 +26,19 @@ labels, tool names and counts, which can still name files or tasks.
 
 `neonhive report --audit` adds an audit trail: the commands the agents ran, the
 paths they read and wrote, the URLs they fetched and their web searches, each
-cut to 160 characters, with control and invisible format characters removed and
-URL credentials, query strings and fragments removed. URL path segments are kept
-as they are, so a token inside a path is shown. The home directory is written `~`
-in paths and commands where it starts a path, but only as this machine spells
-it: `$HOME`, a path through a symlink, a path glued to a word that is not an
-option (`cd/home/you`) or a session recorded on another machine keep the real
-path. The patch body of a script that runs `apply_patch` and does more is cut
-from its command line and marked `…`; file content written to a file any other
-way (`cat > .env <<EOF`, `echo` into a file) stays in the command. A command
-line can still hold a secret or private text (a token passed as an argument, for
-example), and paths can name private files. The trail is left out unless you
+cut to 160 characters, with control characters and the invisible format
+characters that can hide or reorder text removed, and URL credentials, query
+strings and fragments removed. A URL whose host is not certain is shown only as
+its scheme and `://…`. URL path segments are kept as they are, so a token inside
+a path is shown. The home directory is written `~` in paths and commands where
+it starts a path, but only as this machine spells it: `$HOME`, a path through a
+symlink, a path glued to a word that is not an option (`cd/home/you`) or a
+session recorded on another machine keep the real path. The patch body of a
+script that runs `apply_patch` and does more is cut from its command line and
+marked `…`; where the end of the patch is not certain, the rest of the script is
+cut too and the line ends with `… (rest of script not shown)`. File content
+written to a file any other way (`cat > .env <<EOF`, `echo` into a file) stays
+in the command. A command line can still hold a secret or private text (a token
+passed as an argument, for example), and paths can name private files. The trail is left out unless you
 pass `--audit`; when you do, read the audit section before you share the report.
 The inspector in the UI always shows the trail, since it stays on your screen.

@@ -220,15 +220,24 @@ was dropped and used again starts over at 1.
 What the trail does to limit what it shows:
 
 - Each entry is one line of at most 160 characters; control characters and
-  invisible format characters (bidirectional controls, zero-width spaces, the
-  byte order mark and the like) are removed.
-- A fetched URL is cut at the first `?` or `#`, and credentials go: everything
-  up to the last `@` in the host part (the text before the first `/` or `\`).
-  When the host part is not a plausible `host` or `host:port`, everything up to
-  the last `@` anywhere goes instead. The path is kept as it is, `@` included,
-  so a token inside a path segment (`/reset/<token>`) is shown. A URL whose
-  scheme is not `http` or `https` (`data:`, `file:` and the like) shows only the
-  scheme. Search queries are kept as written.
+  invisible format characters that can hide or reorder text (bidirectional
+  controls, the zero-width space, the byte order mark and the like) are
+  removed. The zero-width joiner and non-joiner are kept, since they are part
+  of some names. Other invisible characters (variation selectors, for example)
+  are not removed, so two targets can still look alike.
+- A fetched URL is shown only when its host is certain. Credentials go
+  (everything up to the last `@` in the host part, the text before the first
+  `/`, `\`, `?` or `#`), and the URL is cut at the first `?` or `#`. When what
+  is left is not a plausible `host`, `host:port` or bracketed IPv6 address, or
+  an `@` sits after a `?` or `#` in the host part (`https://user:pa?ss@host/`),
+  the entry is only the scheme and `://…` (or `…` without a scheme): nothing
+  else of the URL is shown, and no guess at the host. A URL without a scheme
+  is read the same way, so `token:x-oauth-basic@github.com/o/r` shows
+  `github.com/o/r`. The path is kept as it is, `@` included, so a token
+  inside a path segment (`/reset/<token>`) is shown. A URL whose scheme is not
+  `http` or `https` (`data:`, `file:` and the like) shows only the scheme. A
+  backslash ends the host part, as browsers read it. Search queries are kept
+  as written.
 - Paths inside the session's first working directory are shown relative to it,
   and the home directory is written `~` in paths and in command text, wherever
   it starts a path: after a space, a quote, `=` or `:`, after an option glued
@@ -237,15 +246,23 @@ What the trail does to limit what it shows:
   as the home directory of another machine, so a session recorded elsewhere and
   replayed here keeps its absolute paths. A home directory that is not an
   absolute path is not looked for.
-- A shell script that applies a patch and also does something else is listed
-  as a command with each patch cut out and replaced by `…` (the patched files
-  are listed as written); the text before and after the patch stays. A patch
-  is found from `apply_patch` followed by a heredoc, or from its `*** Begin
-  Patch` or file lines; file content written any other way (`cat > .env <<EOF`,
-  `echo ... > file`) is part of the command and is shown. The part cut out can
-  hold a substitution the shell runs (`$(...)` in a heredoc whose delimiter is
-  not quoted); such a call is always listed as a command, ending in `…`, but
-  what the substitution runs is not shown.
+- A shell script that applies a patch (`apply_patch` or `applypatch`) and
+  also does something else is listed as a command with each patch cut out and
+  replaced by `…` (the patched files are listed as written). For a heredoc
+  only the body lines are cut: the rest of the `<<'EOF'` line stays
+  (`apply_patch … && rm -rf build`), and so does everything after the closing
+  line. For a here-string (`<<<`) only its argument is cut; for a quoted
+  argument, from `*** Begin Patch` to a line that starts with `*** End Patch`.
+  When the end of a patch is not certain (an unclosed quote, a delimiter the
+  shell could expand, no closing line), everything from the patch on is cut
+  and the entry ends with `… (rest of script not shown)`: commands may be
+  missing from it. A script that only mentions patch lines or `apply_patch` in
+  a string or comment can have text cut the same way, always with a mark.
+  File content written any other way (`cat > .env <<EOF`, `echo ... > file`)
+  is part of the command and is shown. The part cut out can hold a
+  substitution the shell runs (`$(...)` in a heredoc whose delimiter is not
+  quoted); such a call is always listed as a command, but what the
+  substitution runs is not shown.
 - Commands are not searched for secrets. A token passed as an argument or set in
   an inline environment variable appears as written, up to the 160-character cut.
 
