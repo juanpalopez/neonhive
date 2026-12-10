@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// A running agent with no activity for this long is shown as idle.
 pub const IDLE_MS: i64 = 300_000;
 /// Stopped stretches kept per agent (see [`Agent::pauses`]).
-pub const MAX_PAUSES: usize = 32;
+pub const MAX_PAUSES: usize = 256;
 /// Event-stream lines kept for scroll-back. A line is a timestamp, an agent id
 /// and at most 160 chars of text (see `say`), about 250 bytes on average and
 /// under 1 KiB at worst, so 10,000 lines cost about 2.5 MB, 10 MB at worst.
@@ -54,10 +54,14 @@ pub struct Agent {
     /// Stretches in which the agent had finished and then acted again:
     /// `(finished, resumed)`, oldest first. The agent ran from `spawned_ts`
     /// to `finished_ts` (or now) except in these. At most [`MAX_PAUSES`]:
-    /// when one more comes, the shortest is dropped, so that stretch counts
-    /// as running. The count of stops is lost; time is overstated by at most
-    /// the shortest pause.
+    /// when one more comes, the shortest of all of them, the new one
+    /// included, is dropped and counted in `dropped_pauses`. A dropped
+    /// stretch reads as running, so the time an agent ran is overstated by
+    /// the sum of its dropped pauses, and other agents may seem to overlap
+    /// it there; a view must say so when `dropped_pauses` is not 0.
     pub pauses: Vec<(i64, i64)>,
+    /// Pauses dropped past [`MAX_PAUSES`]. See [`Agent::pauses`].
+    pub dropped_pauses: u32,
     /// Spawn order; keeps the layout stable.
     pub order: usize,
 }
@@ -66,15 +70,16 @@ impl Agent {
     /// Record a stretch from `stop` to `resume` in which the agent did not
     /// run. See [`Agent::pauses`] for the bound.
     fn pause(&mut self, stop: i64, resume: i64) {
-        if self.pauses.len() >= MAX_PAUSES {
+        self.pauses.push((stop, resume));
+        if self.pauses.len() > MAX_PAUSES {
             let len = |p: &(i64, i64)| p.1.saturating_sub(p.0);
-            // The first shortest one, so the choice never depends on more
-            // than the order of events.
+            // The first shortest one, the new one included, so the choice
+            // never depends on more than the order of events.
             if let Some(i) = (0..self.pauses.len()).min_by_key(|&i| len(&self.pauses[i])) {
                 self.pauses.remove(i);
+                self.dropped_pauses = self.dropped_pauses.saturating_add(1);
             }
         }
-        self.pauses.push((stop, resume));
     }
 
     /// The token count to show for this agent. See [`Tokens::fresh`].
@@ -316,6 +321,7 @@ impl World {
                     health: Tracker::default(),
                     resumed: false,
                     pauses: Vec::new(),
+                    dropped_pauses: 0,
                     order: self.order.len() - 1,
                 },
             );
@@ -844,6 +850,24 @@ mod tests {
         assert_eq!(p.len(), MAX_PAUSES);
         assert!(p.iter().all(|(a, b)| b - a > 1), "{p:?}");
         assert!(p.windows(2).all(|w| w[0].1 < w[1].0), "{p:?}");
+        assert_eq!(w.agents["b"].dropped_pauses, 1);
+
+        // The incoming pause competes too: a 1 ms pause past the bound is
+        // the one dropped, not one of the hour-long ones before it.
+        let mut w = World::new("proj");
+        w.apply(&ev(1, spawn("c", ROOT)), false);
+        let hour = 3_600_000;
+        let mut t = 10;
+        for k in 0..(MAX_PAUSES as i64 + 1) {
+            w.apply(&ev(t, finish("c")), false);
+            t += if k == MAX_PAUSES as i64 { 1 } else { hour };
+            w.apply(&ev(t, tool("c")), false);
+            t += 5;
+        }
+        let c = &w.agents["c"];
+        assert_eq!(c.pauses.len(), MAX_PAUSES);
+        assert!(c.pauses.iter().all(|(a, b)| b - a == hour));
+        assert_eq!(c.dropped_pauses, 1);
     }
 
     #[test]
