@@ -436,6 +436,7 @@ it in public.
 | `&` | Show matching lines only, or all lines |
 | `f` | Follow the most recently active agent |
 | `c` | Switch the roster between agents and cost by agent type |
+| `t` | Gantt view in place of the graph: a bar per agent from its start to its end, or back |
 | `space` | Pause or resume a replay; pauses the demo into a replay |
 | `.` `,` | Step to the next or previous event (pauses first); not in a live session |
 | `{` `}` | Jump backwards or forwards by one twentieth of the session; not in a live session |
@@ -466,6 +467,44 @@ screen; panning by hand stops following, and holds until you select another agen
 Zoomed out, the graph lays out at most 96 nodes; in a larger session the selected
 agent and flagged agents come first. The graph panel needs 8 rows inside its border,
 so in a terminal under about 21 rows press `z` to show it full size.
+
+### Gantt view
+
+Press `t`, or start with `--gantt`, to swap the graph for a Gantt chart: one row per
+agent, subagents under the agent that spawned them, and a bar from when each started
+to when it finished (or to the current replay position while it is still running).
+An agent that finished and was later resumed shows `╌` for the time it was stopped.
+An agent keeps its 256 longest stops; past that the shortest are dropped, drawn and
+counted as running, and the row gets a `*` before its status glyph, explained in the
+legend: its bar and `RAN` are longer than the time it really ran, and the peak may
+be too high.
+It shows whether subagents really ran in parallel, which one a parent waited for, and
+where the time went. The panel title gives the peak: the most subagents active at
+the same moment, where an idle subagent counts only up to its last activity and a
+resumed one not while it was stopped. `RAN` beside each name is counted the same
+way. `t` again brings the graph back. The selection keys, the inspector and `z` work
+as in the graph; rows scroll with the selection. Rows nested deeper than four levels
+give their depth after the corner (`└5`).
+
+Status reads without colour: the glyph before each name is the one the roster uses
+(`●` running, `◌` idle, `✔` done, `✖` failed, `▲` flagged), a running bar is solid
+and ends in `▶`, a finished one is `▓`, a failed one is `▒` ending in `✖`, and an
+idle agent's bar turns to `░` after its last activity. An agent that ran for less
+than one column of time is a thin `▎`; it may share its column with a neighbour.
+Otherwise two bars that did not overlap in time never share a column.
+
+A long stretch with no events at all (at least five minutes, and at least a quarter
+of the time that stays on the axis) is cut down to a single `≈` column, as a replay
+skips dead time. The panel title gives the number of cuts and the total time cut,
+or only the total in a short form such as `≈13h40 cut` when the panel is narrow; it
+is dropped only when even that does not fit. The axis labels each `≈` with the time
+it cut where there is room, in a short form such as `1h05` when the full one does not
+fit, and leaves the marker alone when neither does. A label always touches its own `≈`
+and has a free cell on its other side, so it never reads as another cut's. Each
+stretch between two cuts has its own scale (a five-second stretch still gets a
+column), so compare widths only within one stretch; the ticks give elapsed time
+since the session started, in every stretch they fit in, and a stretch with room for
+only one tick also gives its end time at its right edge (`2:10:00┤`).
 
 ### Cost estimates
 
@@ -517,6 +556,7 @@ neonhive --demo --snapshot 20 --svg shot.svg               # one frame
 neonhive --demo --snapshot 14 --svg loop.svg --frames 30   # animated loop
 neonhive --demo --svg range.svg --from 30 --to 90          # 60 s of replay, animated
 neonhive --demo --snapshot 20 --captions                   # with a caption
+neonhive --demo --snapshot 20 --gantt                      # the Gantt view
 ```
 
 `--from` is another name for `--snapshot`; both count seconds of replay as you would
@@ -577,7 +617,6 @@ contributions. An adapter implements one trait; see
 Planned work is tracked as issues on the [roadmap board](https://github.com/users/juanpalopez/projects/5).
 
 - Adapters for more agent tools (Codex CLI is done; Gemini CLI and OpenCode are open)
-- Timeline view: which agents ran in parallel and where the time went
 - Audit trail: commands run and files touched, per agent
 - Zoom and pan for very wide swarms
 - Themes

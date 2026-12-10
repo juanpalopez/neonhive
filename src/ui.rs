@@ -1,5 +1,7 @@
 //! Rendering. Everything draws straight into the ratatui buffer.
 
+mod gantt;
+
 use crate::app::{
     log_who, side_width, stream_height, App, Mode, Panel, BODY_MIN_H, BORN_SECS, DYING_SECS,
     SIDE_MIN_TERM_W, STREAM_MIN_H,
@@ -75,8 +77,7 @@ fn pane_for(
     if focused && app.panes.maximised {
         right.insert(0, (0, Span::styled(" z restore ", fg(fx::DIM))));
     }
-    let left = title.chars().count() + usize::from(focused);
-    let mut room = (area_w as usize).saturating_sub(left + 4);
+    let mut room = title_room(title, app, p, area_w);
     let mut by_rank: Vec<usize> = (0..right.len()).collect();
     by_rank.sort_by_key(|&i| std::cmp::Reverse(right[i].0));
     let mut keep = vec![false; right.len()];
@@ -98,6 +99,12 @@ fn pane_for(
     } else {
         block.title(Line::from(spans).right_aligned())
     }
+}
+
+/// Cells [`pane_for`] has for status parts beside `title`.
+fn title_room(title: &str, app: &App, p: Panel, area_w: u16) -> usize {
+    let left = title.chars().count() + usize::from(app.panes.focus == p);
+    (area_w as usize).saturating_sub(left + 4)
 }
 
 pub fn agent_color(a: &Agent) -> Rgb {
@@ -495,6 +502,9 @@ fn packet_color(kind: PacketKind) -> Rgb {
 }
 
 fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
+    if app.gantt.on {
+        return gantt::draw(buf, area, app);
+    }
     // Zoomed out: say so, and which way the layout continues past the panel.
     let mut right = Vec::new();
     if app.zoomed_out {
@@ -1398,7 +1408,7 @@ fn split_chars(s: &str, n: usize) -> (&str, &str) {
     s.split_at(cut)
 }
 
-const HELP: [&str; 42] = [
+const HELP: [&str; 44] = [
     "tab / S-tab  focus next / previous panel",
     "z            full size focused panel, again",
     "             or esc to restore",
@@ -1422,6 +1432,8 @@ const HELP: [&str; 42] = [
     "",
     "f            follow most recent activity",
     "c            roster: cost by agent type",
+    "t            Gantt view instead of graph:",
+    "             a bar per agent, start to end",
     "space        pause or resume replay or demo",
     ". ,          paused: step to next / previous",
     "             event (pauses a playing replay)",
@@ -1534,7 +1546,10 @@ mod tests {
             app.jump_error(1);
             assert!(app.notice().is_some());
             for h in (1..70).step_by(3) {
-                frame(&mut app, w, h);
+                for gantt in [false, true] {
+                    app.gantt.on = gantt;
+                    frame(&mut app, w, h);
+                }
                 app.tick(1.0 / 30.0);
                 app.cost_view = !app.cost_view;
             }
@@ -2090,6 +2105,7 @@ mod tests {
                 frame(&mut app, w, h);
                 app.tick(1.0 / 30.0);
                 app.selected = (app.selected + 37) % app.world.order.len();
+                app.gantt.on = !app.gantt.on;
             }
         }
     }

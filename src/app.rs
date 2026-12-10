@@ -1,6 +1,7 @@
 //! View model: playback clock, graph layout and animation state.
 
 use crate::event::{Event, Kind, Source, ROOT};
+use crate::gantt;
 use crate::state::{Fx, LogLine, PacketKind, Status, World};
 use crate::util::{clean, contains_ci, needle, now_ms};
 use std::collections::{HashMap, VecDeque};
@@ -189,6 +190,8 @@ pub struct App {
     /// Live mode may pause into a replay. Set for scripted sources (the
     /// demo); a real live session cannot be paused or stepped.
     pub pausable: bool,
+    /// The Gantt view, shown in place of the graph. See [`crate::gantt`].
+    pub gantt: gantt::GanttView,
     /// Events per timeline column, kept until the history grows or the
     /// number of columns changes: (events counted, counts).
     density: (usize, Vec<u32>),
@@ -253,6 +256,7 @@ impl App {
             panes: Panes::default(),
             captions: false,
             pausable: false,
+            gantt: gantt::GanttView::default(),
             density: (0, Vec::new()),
             errors: ErrorScan::new(),
             notice: None,
@@ -302,7 +306,12 @@ impl App {
 
     pub fn select(&mut self, delta: i32) {
         let n = self.world.order.len() as i32;
-        self.selected = (self.selected as i32 + delta).clamp(0, (n - 1).max(0)) as usize;
+        self.selected = if self.gantt.on && self.panes.focus == Panel::Graph {
+            // Rows there are in tree order, not spawn order.
+            gantt::step(&self.world, self.selected, delta)
+        } else {
+            (self.selected as i32 + delta).clamp(0, (n - 1).max(0)) as usize
+        };
         self.follow = false;
         self.pan_free = false;
         self.seek_sel = None;
