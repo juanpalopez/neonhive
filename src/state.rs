@@ -7,7 +7,9 @@ use crate::util::clean;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A running agent with no activity for this long is shown as idle.
-const IDLE_MS: i64 = 300_000;
+pub const IDLE_MS: i64 = 300_000;
+/// Stopped stretches kept per agent (see [`Agent::pauses`]).
+pub const MAX_PAUSES: usize = 32;
 /// Event-stream lines kept for scroll-back. A line is a timestamp, an agent id
 /// and at most 160 chars of text (see `say`), about 250 bytes on average and
 /// under 1 KiB at worst, so 10,000 lines cost about 2.5 MB, 10 MB at worst.
@@ -49,11 +51,32 @@ pub struct Agent {
     pub health: Tracker,
     /// Finished at least once and then acted again.
     pub resumed: bool,
+    /// Stretches in which the agent had finished and then acted again:
+    /// `(finished, resumed)`, oldest first. The agent ran from `spawned_ts`
+    /// to `finished_ts` (or now) except in these. At most [`MAX_PAUSES`]:
+    /// when one more comes, the shortest is dropped, so that stretch counts
+    /// as running. The count of stops is lost; time is overstated by at most
+    /// the shortest pause.
+    pub pauses: Vec<(i64, i64)>,
     /// Spawn order; keeps the layout stable.
     pub order: usize,
 }
 
 impl Agent {
+    /// Record a stretch from `stop` to `resume` in which the agent did not
+    /// run. See [`Agent::pauses`] for the bound.
+    fn pause(&mut self, stop: i64, resume: i64) {
+        if self.pauses.len() >= MAX_PAUSES {
+            let len = |p: &(i64, i64)| p.1.saturating_sub(p.0);
+            // The first shortest one, so the choice never depends on more
+            // than the order of events.
+            if let Some(i) = (0..self.pauses.len()).min_by_key(|&i| len(&self.pauses[i])) {
+                self.pauses.remove(i);
+            }
+        }
+        self.pauses.push((stop, resume));
+    }
+
     /// The token count to show for this agent. See [`Tokens::fresh`].
     pub fn shown_tokens(&self) -> u64 {
         match self.tokens.fresh() {
@@ -292,6 +315,7 @@ impl World {
                     recent_tools: VecDeque::new(),
                     health: Tracker::default(),
                     resumed: false,
+                    pauses: Vec::new(),
                     order: self.order.len() - 1,
                 },
             );
@@ -307,6 +331,9 @@ impl World {
         }
         a.last_ts = ts;
         if a.status != Status::Running {
+            if let Some(stop) = a.finished_ts.filter(|&f| ts > f) {
+                a.pause(stop, ts);
+            }
             a.status = Status::Running;
             a.finished_ts = None;
             a.resumed = true;
@@ -780,6 +807,43 @@ mod tests {
         w.apply(&ev(40, tool("a1")), false);
         assert_eq!(w.agents["a1"].status, Status::Running);
         assert_eq!(w.agents["a1"].finished_ts, None);
+        assert_eq!(w.agents["a1"].pauses, [(20, 40)]);
+    }
+
+    #[test]
+    fn resumed_agent_keeps_the_stretches_it_was_stopped() {
+        let finish = |id: &str| Kind::Finish {
+            id: id.into(),
+            ok: true,
+            tokens: None,
+        };
+        let mut w = World::new("proj");
+        w.apply(&ev(1_000, spawn("a", ROOT)), false);
+        w.apply(&ev(60_000, finish("a")), false);
+        w.apply(&ev(240_000, tool("a")), false);
+        w.apply(&ev(250_000, tool("a")), false);
+        w.apply(&ev(300_000, finish("a")), false);
+        // A late tool error does not resume it, so it adds no pause.
+        w.apply(&ev(310_000, Kind::ToolError { agent: "a".into() }), false);
+        let a = &w.agents["a"];
+        assert_eq!(a.pauses, [(60_000, 240_000)]);
+        assert_eq!((a.spawned_ts, a.finished_ts), (1_000, Some(300_000)));
+
+        // Past the bound the shortest pause goes; the rest stay in order.
+        let mut w = World::new("proj");
+        w.apply(&ev(1, spawn("b", ROOT)), false);
+        let mut t = 10;
+        for k in 0..(MAX_PAUSES as i64 + 1) {
+            w.apply(&ev(t, finish("b")), false);
+            // The third pause is the shortest: 1 ms, against 10 + k.
+            t += if k == 2 { 1 } else { 10 + k };
+            w.apply(&ev(t, tool("b")), false);
+            t += 5;
+        }
+        let p = &w.agents["b"].pauses;
+        assert_eq!(p.len(), MAX_PAUSES);
+        assert!(p.iter().all(|(a, b)| b - a > 1), "{p:?}");
+        assert!(p.windows(2).all(|w| w[0].1 < w[1].0), "{p:?}");
     }
 
     #[test]
