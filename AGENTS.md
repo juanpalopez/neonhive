@@ -75,6 +75,7 @@ Tests do not show what the screen looks like. For any change to `ui`, `app` layo
 | `src/app.rs` | Playback clock, stepping, layout, animation state |
 | `src/caption.rs` | Plain-language captions for events (teaching mode) |
 | `src/ui.rs` | Rendering into the ratatui buffer |
+| `src/gantt.rs` | Gantt view shown in place of the graph: row order, time axis with cut gaps, drawing |
 | `src/picker.rs` | Session list screen |
 | `src/report.rs` | `neonhive report`: Markdown or JSON summary, never prompts |
 | `src/watch.rs` | `neonhive watch`: alert logic (`Watcher`, `Idle`), pure and clock-free |

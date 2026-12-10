@@ -5,6 +5,7 @@ mod codex;
 mod demo;
 mod event;
 mod fx;
+mod gantt;
 mod health;
 mod picker;
 mod pricing;
@@ -79,6 +80,10 @@ struct Args {
     /// Start with captions on: a plain-language line about each event.
     #[arg(long)]
     captions: bool,
+    /// Start in the Gantt view: a bar per agent on a time axis, in place of
+    /// the graph.
+    #[arg(long)]
+    gantt: bool,
     /// Frame size for --snapshot.
     #[arg(long, default_value = "140x40", value_name = "WxH")]
     size: String,
@@ -214,6 +219,7 @@ fn open(path: &Path, info: Option<&SessionInfo>, args: &Args) -> App {
     };
     let mut app = App::new(source(path), mode, &project, &title);
     app.captions = args.captions;
+    app.gantt.on = args.gantt;
     app.speed_idx = SPEEDS
         .iter()
         .position(|s| *s >= args.speed)
@@ -386,6 +392,7 @@ fn run(term: &mut DefaultTerminal, args: &Args) -> anyhow::Result<()> {
     if args.demo {
         let mut app = demo();
         app.captions = args.captions;
+        app.gantt.on = args.gantt;
         view(term, app)?;
         return Ok(());
     }
@@ -526,6 +533,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
         KeyCode::Char('&') => app.panes.filter = !app.panes.filter,
         KeyCode::Char('f') => app.follow = !app.follow,
         KeyCode::Char('c') => app.cost_view = !app.cost_view,
+        KeyCode::Char('t') => app.gantt.on = !app.gantt.on,
         KeyCode::Char(' ') => app.toggle_pause(),
         KeyCode::Char('.') => {
             app.step_forward();
@@ -603,6 +611,7 @@ fn snapshot(args: &Args, secs: f64) -> anyhow::Result<()> {
         open(path, None, args)
     };
     app.captions = args.captions;
+    app.gantt.on = args.gantt;
     if let Some(warning) = export_warning(args) {
         eprintln!("{warning}");
     }
@@ -1037,6 +1046,29 @@ mod tests {
         typed(&mut app, ".,e");
         assert_eq!(app.panes.query, ".,e");
         assert!(app.captions);
+    }
+
+    #[test]
+    fn t_toggles_the_gantt_view_and_the_flag_starts_in_it() {
+        let mut app = demo_app();
+        assert!(!app.gantt.on);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.gantt.on);
+        // Selection keys move by chart row and the inspector follows.
+        app.selected = 0;
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected, gantt::rows(&app.world)[1].agent.order);
+        assert!(!app.follow);
+        // While typing a search it is just a character.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "t");
+        assert!(app.gantt.on);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(!app.gantt.on);
+        assert!(args(&["--demo", "--gantt"]).gantt);
+        assert!(args(&["--demo", "--snapshot", "5", "--gantt", "--svg", "x.svg"]).gantt);
+        assert!(!args(&["--demo"]).gantt);
     }
 
     #[test]

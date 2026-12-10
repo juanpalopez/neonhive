@@ -215,6 +215,16 @@ braille canvas (2x4 dots per cell) so lines have sub-cell resolution. Node boxes
 are composed cell by cell, which is what lets the spawn and dissolve effects
 replace individual characters.
 
+`src/gantt.rs` is the Gantt view that `t` shows in place of the graph. It keeps
+no model of its own: each frame it derives the rows (`rows`: every agent followed
+by its subagents), the time axis (`Axis`) and the bars from `World` and the events
+applied so far (`App::applied`), on the world clock, so a replay draws the same
+chart every run. `Axis` cuts long stretches with no events down to one marked
+column, the idea playback uses for dead time, and lays the rest out in whole
+columns. Its only state is `gantt::State` in `App`: whether it is on, and the row
+scroll. `ui.rs` hands it the graph panel's area; `App::select` asks it for the
+next row, because rows are in tree order and the roster is in spawn order.
+
 `src/svg.rs` turns rendered buffers into SVG. For an animation it cuts every frame
 into runs of same-styled text and writes each run once for every unbroken stretch
 of frames it appears in, as a group with a CSS animation that shows it for that

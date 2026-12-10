@@ -25,13 +25,13 @@ const GLITCH: [char; 12] = ['▓', '▒', '░', '#', '%', '/', '\\', '0', '1', 
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// Marks an agent flagged by `crate::health`. Single-width on every terminal,
 /// unlike the warning sign emoji.
-const HEALTH_GLYPH: &str = "▲";
+pub(crate) const HEALTH_GLYPH: &str = "▲";
 
-fn fg(c: Rgb) -> Style {
+pub(crate) fn fg(c: Rgb) -> Style {
     Style::default().fg(c.c())
 }
 
-fn bold(c: Rgb) -> Style {
+pub(crate) fn bold(c: Rgb) -> Style {
     fg(c).add_modifier(Modifier::BOLD)
 }
 
@@ -64,7 +64,7 @@ fn pane(title: &'static str, focused: bool) -> Block<'static> {
 /// right of the top border. Each part has a priority; parts that do not fit
 /// beside the title are dropped, lowest priority first. A maximised panel
 /// adds a restore hint at the lowest priority.
-fn pane_for(
+pub(crate) fn pane_for(
     title: &'static str,
     app: &App,
     p: Panel,
@@ -108,7 +108,7 @@ pub fn agent_color(a: &Agent) -> Rgb {
     }
 }
 
-fn status_style(world: &World, a: &Agent) -> (char, &'static str, Rgb) {
+pub(crate) fn status_style(world: &World, a: &Agent) -> (char, &'static str, Rgb) {
     match a.status {
         Status::Running if world.is_idle(a) => ('◌', "IDLE", fx::DIM),
         Status::Running => ('●', "RUNNING", fx::GREEN),
@@ -414,6 +414,9 @@ fn packet_color(kind: PacketKind) -> Rgb {
 }
 
 fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
+    if app.gantt.on {
+        return crate::gantt::draw(buf, area, app);
+    }
     let block = pane_for(
         " NEURAL TOPOLOGY ",
         app,
@@ -1214,7 +1217,7 @@ fn split_chars(s: &str, n: usize) -> (&str, &str) {
     s.split_at(cut)
 }
 
-const HELP: [&str; 34] = [
+const HELP: [&str; 36] = [
     "tab / S-tab  focus next / previous panel",
     "z            full size focused panel, again",
     "             or esc to restore",
@@ -1234,6 +1237,8 @@ const HELP: [&str; 34] = [
     "",
     "f            follow most recent activity",
     "c            roster: cost by agent type",
+    "t            Gantt view instead of graph:",
+    "             a bar per agent, start to end",
     "space        pause or resume replay or demo",
     ". ,          paused: step to next / previous",
     "             event (pauses a playing replay)",
@@ -1337,7 +1342,10 @@ mod tests {
         app.captions = true;
         for w in (1..220).step_by(7) {
             for h in (1..70).step_by(3) {
-                frame(&mut app, w, h);
+                for gantt in [false, true] {
+                    app.gantt.on = gantt;
+                    frame(&mut app, w, h);
+                }
                 app.tick(1.0 / 30.0);
                 app.cost_view = !app.cost_view;
             }
@@ -1511,6 +1519,7 @@ mod tests {
                 frame(&mut app, w, h);
                 app.tick(1.0 / 30.0);
                 app.selected = (app.selected + 37) % app.world.order.len();
+                app.gantt.on = !app.gantt.on;
             }
         }
     }

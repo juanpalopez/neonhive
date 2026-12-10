@@ -287,6 +287,7 @@ the table readable.
 | `&` | Show matching lines only, or all lines |
 | `f` | Follow the most recently active agent |
 | `c` | Switch the roster between agents and cost by agent type |
+| `t` | Gantt view in place of the graph: a bar per agent from its start to its end, or back |
 | `space` | Pause or resume a replay; pauses the demo into a replay |
 | `.` `,` | Step to the next or previous event (pauses first); not in a live session |
 | `e` | Captions: explain the most recent event in plain words |
@@ -303,6 +304,28 @@ Scrolling the stream back pauses it: the title shows `PAUSED` and how many lines
 arrived since; `G` or scrolling down to the last line follows again. Panel sizes
 are kept within limits that leave every panel usable and adapt when the terminal is
 resized.
+
+### Gantt view
+
+Press `t`, or start with `--gantt`, to swap the graph for a Gantt chart: one row per
+agent, subagents under the agent that spawned them, and a bar from when each started
+to when it finished (or to the current replay position while it is still running).
+It shows whether subagents really ran in parallel (the panel title also gives the
+most that ran at once), which one a parent waited for, and where the time went.
+`t` again brings the graph back. The selection keys, the inspector and `z` work as
+in the graph; rows scroll with the selection.
+
+Status reads without colour: the glyph before each name is the one the roster uses
+(`●` running, `◌` idle, `✔` done, `✖` failed, `▲` flagged), a running bar is solid
+and ends in `▶`, a finished one is `▓`, a failed one is `▒` ending in `✖`, and an
+idle agent's bar turns to `░` after its last activity. An agent that ran for less
+than one column of time is a thin `▎`.
+
+A long stretch with no events at all (at least five minutes, and at least a quarter
+of the time that stays on the axis) is cut down to a single `≈` column, as a replay
+skips dead time. The axis says how much was cut at each `≈` and the panel title
+gives the total, so compressed time is never drawn as if it were real time. Times
+on the axis are elapsed time since the session started.
 
 ### Cost estimates
 
@@ -354,6 +377,7 @@ neonhive --demo --snapshot 20 --svg shot.svg               # one frame
 neonhive --demo --snapshot 14 --svg loop.svg --frames 30   # animated loop
 neonhive --demo --svg range.svg --from 30 --to 90          # 60 s of replay, animated
 neonhive --demo --snapshot 20 --captions                   # with a caption
+neonhive --demo --snapshot 20 --gantt                      # the Gantt view
 ```
 
 `--from` is another name for `--snapshot`; both count seconds of replay as you would
@@ -414,7 +438,6 @@ contributions. An adapter implements one trait; see
 Planned work is tracked as issues on the [roadmap board](https://github.com/users/juanpalopez/projects/5).
 
 - Adapters for more agent tools (Codex CLI is done; Gemini CLI and OpenCode are open)
-- Timeline view: which agents ran in parallel and where the time went
 - Timeline scrubbing and jump-to-error in replays
 - Compare two sessions
 - Audit trail: commands run and files touched, per agent
