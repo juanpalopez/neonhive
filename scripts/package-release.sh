@@ -9,12 +9,13 @@
 # The name carries no version, so releases/latest/download/<name> always works.
 # Prints the archive path. Checksums are written later, over all archives at once
 # (see the "upload binaries" job in .github/workflows/release.yml).
-# Env: TARGET_DIR overrides the cargo target directory (default: target).
+# Relative paths (out-dir, TARGET_DIR) resolve against the directory you run it from.
+# Env: TARGET_DIR overrides the cargo target directory (default: target/ in the repository).
 set -euo pipefail
 
 target="${1:?usage: package-release.sh <target> [out-dir]}"
 out_dir="${2:-dist}"
-target_dir="${TARGET_DIR:-target}"
+target_dir="${TARGET_DIR:-}"
 
 fail() {
   echo "::error title=Package::$*" >&2
@@ -25,7 +26,14 @@ fail() {
 [[ "$target" =~ ^[a-z0-9_]+(-[a-z0-9_]+)+$ ]] ||
   fail "Target '${target}' does not look like a Rust target triple."
 
+# Make both paths absolute before the cd below changes what a relative path means.
+[[ "$out_dir" == /* ]] || out_dir="${PWD}/${out_dir}"
+if [[ -n "$target_dir" && "$target_dir" != /* ]]; then
+  target_dir="${PWD}/${target_dir}"
+fi
+
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+target_dir="${target_dir:-${PWD}/target}"
 
 exe=neonhive
 [[ "$target" == *windows* ]] && exe=neonhive.exe
@@ -35,7 +43,6 @@ binary="${target_dir}/${target}/release/${exe}"
 
 name="neonhive-${target}"
 mkdir -p "$out_dir"
-out_dir="$(cd "$out_dir" && pwd)"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 

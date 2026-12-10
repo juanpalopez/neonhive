@@ -36,7 +36,7 @@ cargo install neonhive
 neonhive --demo
 ```
 
-No Rust toolchain? [Install](#install) has Homebrew and prebuilt binaries.
+No Rust toolchain? Prebuilt binaries and Homebrew are on the way; see [Install](#install).
 
 ## Features
 
@@ -66,14 +66,19 @@ No Rust toolchain? [Install](#install) has Homebrew and prebuilt binaries.
 
 ### Homebrew (macOS and Linux)
 
+Not available yet: this works once the `juanpalopez/homebrew-tap` repository is
+published, after the first release with prebuilt binaries.
+
 ```sh
 brew install juanpalopez/tap/neonhive
 ```
 
 ### Prebuilt binaries
 
-Every [release](https://github.com/juanpalopez/neonhive/releases) after 0.1.0 carries
-a binary for each platform below, and a `SHA256SUMS` file. No Rust toolchain is needed.
+Starting with the first [release](https://github.com/juanpalopez/neonhive/releases)
+after 0.1.0 (not yet cut; 0.1.0 has no binaries), every release carries a binary for
+each platform below, and a `SHA256SUMS` file. No Rust toolchain is needed. Until then,
+install [from source](#from-source).
 
 | Platform | Archive |
 | --- | --- |
@@ -90,6 +95,7 @@ the latest release, pick your archive and unpack the binary into a directory on 
 ```sh
 archive=neonhive-x86_64-unknown-linux-musl
 curl -fsSL "https://github.com/juanpalopez/neonhive/releases/latest/download/$archive.tar.gz" | tar -xz
+sudo mkdir -p /usr/local/bin    # missing on a fresh Apple-silicon Mac, still on its PATH
 sudo install "$archive/neonhive" /usr/local/bin/
 ```
 
@@ -465,7 +471,7 @@ Planned work is tracked as issues on the [roadmap board](https://github.com/user
 - Audit trail: commands run and files touched, per agent
 - Zoom and pan for very wide swarms
 - Themes
-- Prebuilt binaries and Homebrew
+- Homebrew tap and the first release with prebuilt binaries (the release workflow builds them; see [Install](#install))
 
 ## FAQ
 

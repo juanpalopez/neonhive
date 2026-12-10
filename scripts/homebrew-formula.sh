@@ -4,11 +4,15 @@
 #   e.g. gh release download v0.2.0 --repo juanpalopez/neonhive --pattern SHA256SUMS
 #        scripts/homebrew-formula.sh v0.2.0 SHA256SUMS > Formula/neonhive.rb
 # Reads the SHA256SUMS file of that release (default: ./SHA256SUMS; "-" for stdin), which
-# must list the four macOS and Linux archives. Archive names carry no version, so the
+# must list the four macOS and Linux archives; CRLF line endings are accepted.
+# Only for a stable tag (vX.Y.Z): the formula has no version line, because Homebrew
+# reads the version from the /releases/download/vX.Y.Z/ part of the URL, and it would
+# misread a pre-release suffix there. Archive names carry no version, so the
 # file must come from the release named by <tag>: the script cannot tell. Writes the
 # formula to stdout; nothing else is touched. The formula belongs in a tap repository,
 # see docs/RELEASING.md.
-# Env: REPO overrides the GitHub repository (default: juanpalopez/neonhive).
+# Env: REPO overrides the GitHub repository (default: juanpalopez/neonhive); it must be
+#      <owner>/<name>, letters, digits, '_', '.' and '-' only.
 set -euo pipefail
 
 tag="${1:?usage: homebrew-formula.sh <tag> [SHA256SUMS]}"
@@ -20,15 +24,19 @@ fail() {
   exit 1
 }
 
-[[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]] ||
+[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
   fail "tag '${tag}' is not of the form vX.Y.Z or vX.Y.Z-suffix"
-version="${BASH_REMATCH[1]}"
+[[ "$tag" == *-* ]] &&
+  fail "tag '${tag}' is a pre-release; the Homebrew formula is only written for a stable release"
+# The value goes into the formula's Ruby strings; refuse anything but owner/name.
+[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
+  fail "REPO '${repo}' is not of the form <owner>/<name>"
 
 if [[ "$sums_file" == - ]]; then
-  sums="$(cat)"
+  sums="$(tr -d '\r')"
 else
   [[ -f "$sums_file" ]] || fail "${sums_file} does not exist; download it from the ${tag} release"
-  sums="$(cat "$sums_file")"
+  sums="$(tr -d '\r' < "$sums_file")"
 fi
 
 # sha_for <target>: the checksum of that target's archive, or an error.
@@ -53,7 +61,6 @@ cat << FORMULA
 class Neonhive < Formula
   desc "Terminal UI that visualizes AI agents and subagents, live or as a replay"
   homepage "https://github.com/${repo}"
-  version "${version}"
   license "MIT"
 
   on_macos do
@@ -82,6 +89,8 @@ class Neonhive < Formula
     bin.install "neonhive"
   end
 
+  # version is the one Homebrew reads from the URL, so this checks that the
+  # binary reports the release it was downloaded from.
   test do
     assert_match version.to_s, shell_output("#{bin}/neonhive --version")
   end
