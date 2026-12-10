@@ -24,7 +24,7 @@ jobs:
       # name `conventional title` always run and report.
       - name: Check title (everyone but Dependabot)
         if: github.event.pull_request.user.login != 'dependabot[bot]'
-        uses: amannn/action-semantic-pull-request@v5
+        uses: amannn/action-semantic-pull-request@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -49,7 +49,7 @@ jobs:
 
       - name: Check title (Dependabot, type required, case not)
         if: github.event.pull_request.user.login == 'dependabot[bot]'
-        uses: amannn/action-semantic-pull-request@v5
+        uses: amannn/action-semantic-pull-request@v6
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
