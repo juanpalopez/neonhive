@@ -10,6 +10,8 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 const MAX_GAP_SECS: f64 = 1.0;
 const POLL_SECS: f64 = 0.25;
 pub const SPEEDS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
+/// A jump (`App::jump`) moves by the session length divided by this.
+const JUMP_PARTS: i64 = 20;
 pub const BORN_SECS: f64 = 0.6;
 pub const DYING_SECS: f64 = 0.6;
 const PACKET_SECS: f32 = 0.9;
@@ -40,6 +42,10 @@ pub struct App {
     pub world: World,
     source: Box<dyn Source>,
     history: Vec<Event>,
+    /// Earliest and latest timestamp in `history`. Polls are sorted within
+    /// themselves only, so an older event can arrive after a newer one and
+    /// the first and last elements are not the range.
+    range: Option<(i64, i64)>,
     cursor: usize,
     /// Per applied event: whether it wrote a line to the event stream. Filled
     /// as events are applied; applying is deterministic, so it stays valid
@@ -62,6 +68,9 @@ pub struct App {
     pub activity: VecDeque<u32>,
     act_acc: u32,
     act_t: f64,
+    /// The agent selected before a seek moved the selection, kept until the
+    /// user selects again, so a seek back and forwards returns to it.
+    seek_sel: Option<String>,
     /// Graph panel size in cells; set by the renderer.
     pub view: (u16, u16),
     /// Node box width in cells, chosen from how crowded the graph is.
@@ -79,15 +88,28 @@ pub struct App {
     /// Live mode may pause into a replay. Set for scripted sources (the
     /// demo); a real live session cannot be paused or stepped.
     pub pausable: bool,
+    /// Events per timeline column, kept until the history grows or the
+    /// number of columns changes: (events counted, counts).
+    density: (usize, Vec<u32>),
+}
+
+/// `range` widened to cover the events `evs`.
+fn ts_range(range: Option<(i64, i64)>, evs: &[Event]) -> Option<(i64, i64)> {
+    evs.iter().fold(range, |r, e| match r {
+        Some((lo, hi)) => Some((lo.min(e.ts), hi.max(e.ts))),
+        None => Some((e.ts, e.ts)),
+    })
 }
 
 impl App {
     pub fn new(mut source: Box<dyn Source>, mode: Mode, root_label: &str, title: &str) -> Self {
         let history = source.poll();
+        let range = ts_range(None, &history);
         let mut app = Self {
             world: World::new(root_label),
             source,
-            vt: history.first().map(|e| e.ts as f64).unwrap_or(0.0),
+            vt: range.map_or(0.0, |r| r.0 as f64),
+            range,
             history,
             cursor: 0,
             logged: Vec::new(),
@@ -102,6 +124,7 @@ impl App {
             packets: Vec::new(),
             selected: 0,
             follow: true,
+            seek_sel: None,
             activity: VecDeque::from(vec![0; 24]),
             act_acc: 0,
             act_t: 0.0,
@@ -114,6 +137,7 @@ impl App {
             panes: Panes::default(),
             captions: false,
             pausable: false,
+            density: (0, Vec::new()),
         };
         if mode == Mode::Live {
             app.jump_to_end();
@@ -145,13 +169,14 @@ impl App {
     pub fn restart(&mut self) {
         self.world = World::new(&self.root_label);
         self.cursor = 0;
-        self.vt = self.history.first().map(|e| e.ts as f64).unwrap_or(0.0);
+        self.vt = self.range.map_or(0.0, |r| r.0 as f64);
         self.mode = Mode::Replay;
         self.paused = false;
         self.nodes.clear();
         self.packets.clear();
         self.selected = 0;
         self.follow = true;
+        self.seek_sel = None;
         self.stream_tail();
     }
 
@@ -159,14 +184,15 @@ impl App {
         let n = self.world.order.len() as i32;
         self.selected = (self.selected as i32 + delta).clamp(0, (n - 1).max(0)) as usize;
         self.follow = false;
+        self.seek_sel = None;
     }
 
     /// Apply the event at the cursor and move past it. Returns whether it
     /// wrote a line to the event stream.
     fn apply_next(&mut self, animate: bool) -> bool {
-        let ev = self.history[self.cursor].clone();
+        let ev = &self.history[self.cursor];
         let seq = self.world.log_seq;
-        self.world.apply(&ev, animate);
+        self.world.apply(ev, animate);
         let shown = self.world.log_seq != seq;
         match self.logged.get_mut(self.cursor) {
             Some(l) => *l = shown,
@@ -279,14 +305,19 @@ impl App {
         }
         let points = self.step_points(self.cursor);
         let target = points[points.len().saturating_sub(2)];
-        self.rebuild(target);
-        true
+        self.seek(target)
     }
 
     /// Rebuild the world from the start up to (not including) event `target`.
     fn rebuild(&mut self, target: usize) {
         self.world = World::new(&self.root_label);
         self.cursor = 0;
+        self.advance(target);
+        self.settle();
+    }
+
+    /// Apply events up to (not including) event `target`, without animation.
+    fn advance(&mut self, target: usize) {
         // Stalls are found by the clock, not by events: sweep where playback
         // would have, at each stall limit passed before the next event, or
         // where playback lands after skipping dead time.
@@ -298,11 +329,17 @@ impl App {
             }
             self.apply_next(false);
         }
+    }
+
+    /// After events were applied in bulk: put the clock on the last one,
+    /// drop pending animation and keep the selection and the stream scroll
+    /// within what now exists.
+    fn settle(&mut self) {
         self.world.fx.clear();
         self.packets.clear();
         self.vt = match self.cursor.checked_sub(1) {
             Some(last) => self.history[last].ts as f64,
-            None => self.history.first().map(|e| e.ts as f64).unwrap_or(0.0),
+            None => self.range.map_or(0.0, |r| r.0 as f64),
         };
         self.world.now_ts = self.vt as i64;
         self.world.sweep_health();
@@ -319,10 +356,131 @@ impl App {
         }
     }
 
-    /// Whether `.` and `,` do anything: a replay, or a live view that can be
-    /// paused (the demo).
+    /// Whether stepping and seeking do anything: a replay, or a live view
+    /// that can be paused (the demo).
     pub fn can_step(&self) -> bool {
         self.mode == Mode::Replay || self.pausable
+    }
+
+    /// Move to position `target`, so that the world is the one playback
+    /// shows after the first `target` events of the session: 0 is the
+    /// start, and anything at or past the number of events loaded is the
+    /// end. `applied().len()` is the current position. Forwards, the events in between are applied without
+    /// animation, which costs time in proportion to the distance. Backwards,
+    /// the world is rebuilt from the start of the session, which costs time
+    /// in proportion to `target`. A replay keeps playing or stays paused as
+    /// it was; a pausable live view (the demo) pauses into a replay; a live
+    /// session does not seek. Returns whether the position changed.
+    pub fn seek(&mut self, target: usize) -> bool {
+        let target = target.min(self.history.len());
+        if target == self.cursor {
+            return false;
+        }
+        match self.mode {
+            Mode::Live if self.pausable => self.freeze(),
+            Mode::Live => return false,
+            Mode::Replay => {}
+        }
+        // A selection the user made follows its agent across the seek; the
+        // index alone would land on whoever sits there at the new position.
+        if self.follow {
+            self.seek_sel = None;
+        } else if self.seek_sel.is_none() {
+            self.seek_sel = self.world.order.get(self.selected).cloned();
+        }
+        if target > self.cursor {
+            self.advance(target);
+            self.settle();
+        } else {
+            self.rebuild(target);
+        }
+        if let Some(i) = self
+            .seek_sel
+            .as_ref()
+            .and_then(|id| self.world.order.iter().position(|o| o == id))
+        {
+            self.selected = i;
+            self.seek_sel = None;
+        }
+        true
+    }
+
+    /// Seek one twentieth of the session length forwards (`dir` > 0) or
+    /// backwards in time. A jump never stays put in dead time: forwards it
+    /// applies at least the next timestamp, backwards it undoes at least the
+    /// last one. Returns whether the position changed.
+    pub fn jump(&mut self, dir: i32) -> bool {
+        let Some((start, end)) = self.span() else {
+            return false;
+        };
+        let step = ((end - start) / JUMP_PARTS).max(1);
+        let at = self.cursor;
+        let target = if dir > 0 {
+            let Some(next) = self.history.get(at) else {
+                return false;
+            };
+            let to = self.position_ts().saturating_add(step);
+            let ahead = &self.history[at..];
+            let group = ahead.iter().take_while(|e| e.ts == next.ts).count();
+            let reach = ahead.iter().position(|e| e.ts > to);
+            at + reach.unwrap_or(ahead.len()).max(group)
+        } else {
+            let behind = &self.history[..at];
+            let Some(last) = behind.last() else {
+                return false;
+            };
+            let to = self.position_ts().saturating_sub(step);
+            let group = behind.iter().rev().take_while(|e| e.ts == last.ts).count();
+            let reach = behind.iter().position(|e| e.ts > to);
+            reach.unwrap_or(at).min(at - group)
+        };
+        self.seek(target)
+    }
+
+    /// Times of the earliest and latest event loaded, unix ms; `None` for a
+    /// session with no events.
+    pub fn span(&self) -> Option<(i64, i64)> {
+        self.range
+    }
+
+    /// The moment the view shows, unix ms, within `span`: the replay clock,
+    /// or the end of the session in live mode. 0 for an empty session.
+    pub fn position_ts(&self) -> i64 {
+        let Some((start, end)) = self.span() else {
+            return 0;
+        };
+        match self.mode {
+            Mode::Live => end,
+            Mode::Replay => (self.vt as i64).clamp(start, end),
+        }
+    }
+
+    /// The timeline column of time `ts` when the session is drawn `cols`
+    /// columns wide.
+    pub fn timeline_col(&self, ts: i64, cols: usize) -> usize {
+        let Some((start, end)) = self.span() else {
+            return 0;
+        };
+        let len = i128::from(end - start) + 1;
+        let off = i128::from(ts.clamp(start, end) - start);
+        ((off * cols as i128 / len) as usize).min(cols.saturating_sub(1))
+    }
+
+    /// Events per timeline column for a timeline `cols` columns wide: where
+    /// the session was busy. Counted again only when events arrived or the
+    /// width changed.
+    pub fn density(&mut self, cols: usize) -> &[u32] {
+        if self.density.0 != self.history.len() || self.density.1.len() != cols {
+            let mut counts = vec![0u32; cols];
+            if cols > 0 {
+                for ev in &self.history {
+                    let col = self.timeline_col(ev.ts, cols);
+                    counts[col] = counts[col].saturating_add(1);
+                }
+            }
+            self.density = (self.history.len(), counts);
+        }
+        &self.density.1
     }
 
     /// The most recent event that wrote a stream line, and how many other
@@ -351,6 +509,7 @@ impl App {
         if self.clock - self.last_poll >= POLL_SECS {
             self.last_poll = self.clock;
             let mut fresh = self.source.poll();
+            self.range = ts_range(self.range, &fresh);
             self.history.append(&mut fresh);
         }
 
@@ -1858,6 +2017,274 @@ mod tests {
         }
         assert_eq!(app.panes.anchor, None);
         assert_eq!(app.panes.current, None);
+    }
+
+    /// Per agent, in spawn order: status, health flag, tokens and cost.
+    fn picture(app: &App) -> Vec<String> {
+        let w = &app.world;
+        w.order
+            .iter()
+            .map(|id| {
+                let a = &w.agents[id];
+                let cost = a.cost().map(f64::to_bits);
+                format!(
+                    "{id} {:?} {:?} {:?} {cost:?}",
+                    a.status,
+                    w.health(a),
+                    a.tokens
+                )
+            })
+            .collect()
+    }
+
+    /// A world built straight from the first `n` events, as `state` sees it.
+    fn fresh(app: &App, n: usize) -> (usize, usize, u64, u64, u64) {
+        let mut w = World::new("demo");
+        for ev in &app.history[..n] {
+            w.apply(ev, false);
+        }
+        (n, w.order.len(), w.log_seq, w.total_tokens(), w.total_tools)
+    }
+
+    #[test]
+    fn seeking_forward_then_back_lands_where_playing_does() {
+        // Played straight to a point in the middle of the script.
+        let mut played = App::new(Box::new(DemoSource::new(5)), Mode::Replay, "demo", "demo");
+        for _ in 0..20 * 30 {
+            played.tick(1.0 / 30.0);
+        }
+        played.paused = true;
+        for _ in 0..10 * 30 {
+            played.tick(1.0 / 30.0);
+        }
+        let at = played.cursor;
+        assert!(at > 30 && !played.at_end(), "at {at}");
+
+        let mut app = loaded(5, 30);
+        assert_eq!(app.history.len(), played.history.len());
+        // Two demo scripts differ only in the time they start at.
+        let since_start = |a: &App| -> Vec<(i64, String, String)> {
+            let t0 = a.history[0].ts;
+            let rel = |(ts, who, text)| (ts - t0, who, text);
+            lines(a).into_iter().map(rel).collect()
+        };
+        // Forwards past the point, then back to it.
+        assert!(app.seek(usize::MAX));
+        assert!(app.at_end());
+        assert!(app.seek(at));
+        app.tick(0.0);
+        assert_eq!(state(&app), state(&played));
+        assert_eq!(picture(&app), picture(&played));
+        assert!(picture(&app).len() > 2, "several agents compared");
+        assert_eq!(since_start(&app), since_start(&played));
+        assert_eq!(app.world.now_ts, app.history[at - 1].ts);
+        assert_eq!(app.position_ts(), app.history[at - 1].ts);
+        assert!(app.paused, "a paused replay stays paused");
+        // Back further, then forwards to it: forward seeks apply only the
+        // events in between and must agree too.
+        assert!(app.seek(at / 3));
+        assert_eq!(state(&app), fresh(&app, at / 3));
+        assert!(app.seek(at));
+        app.tick(0.0);
+        assert_eq!(state(&app), state(&played));
+        assert_eq!(picture(&app), picture(&played));
+        assert_eq!(since_start(&app), since_start(&played));
+        // Already there.
+        assert!(!app.seek(at));
+        // Stepping still works from a position a seek chose.
+        assert!(app.step_back());
+        assert!(app.step_forward());
+    }
+
+    #[test]
+    fn seek_to_start_and_to_end() {
+        let mut app = loaded(6, 20);
+        let n = app.history.len();
+        let (start, end) = app.span().expect("events loaded");
+        assert!(!app.seek(0), "already at the start");
+        assert!(app.seek(n));
+        assert!(app.at_end());
+        assert_eq!(state(&app), fresh(&app, n));
+        assert_eq!(app.position_ts(), end);
+        assert!(!app.seek(n + 7), "past the end is the end");
+        assert!(app.seek(0));
+        assert_eq!(state(&app), (0, 1, 0, 0, 0));
+        assert_eq!(app.position_ts(), start);
+        assert!(app.caption_event().is_none());
+        app.tick(1.0);
+        assert_eq!(app.cursor, 0, "still paused at the start");
+        // A playing replay keeps playing from where it was put.
+        app.paused = false;
+        assert!(app.seek(n / 2));
+        assert!(!app.paused);
+        let from = app.cursor;
+        for _ in 0..30 {
+            app.tick(1.0 / 30.0);
+        }
+        assert!(app.cursor > from, "playback advanced from {from}");
+    }
+
+    /// Polls handed out one at a time, as a live source grows.
+    struct Polls(VecDeque<Vec<Event>>);
+
+    impl Source for Polls {
+        fn poll(&mut self) -> Vec<Event> {
+            self.0.pop_front().unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn span_covers_events_that_arrive_out_of_order() {
+        let t = 1_700_000_000_000;
+        let say = |ts: i64| Event {
+            ts,
+            kind: Kind::Text {
+                agent: ROOT.into(),
+                text: "x".into(),
+            },
+        };
+        let polls = VecDeque::from(vec![vec![say(t + 10_000), say(t + 20_000)], vec![say(t)]]);
+        let mut app = App::new(Box::new(Polls(polls)), Mode::Replay, "s", "s");
+        app.paused = true;
+        assert_eq!(app.span(), Some((t + 10_000, t + 20_000)));
+        app.tick(1.0);
+        assert_eq!(app.history.len(), 3);
+        let (start, end) = app.span().unwrap();
+        assert_eq!((start, end), (t, t + 20_000), "length 20 s, not 0");
+        assert_eq!((end - start) / JUMP_PARTS, 1_000, "jump step");
+        let columns = app.density(10).iter().filter(|&&c| c > 0).count();
+        assert!(columns > 1, "events share {columns} column");
+        assert_eq!(app.timeline_col(t, 10), 0);
+        assert_eq!(app.timeline_col(t + 20_000, 10), 9);
+        assert_eq!(app.position_ts(), t + 10_000, "the replay clock is kept");
+    }
+
+    #[test]
+    fn selection_follows_its_agent_across_a_seek() {
+        let mut app = loaded(5, 30);
+        let n = app.history.len();
+        assert!(app.seek(n));
+        let last = app.world.order.len() - 1;
+        assert!(last > 2, "several agents");
+        let id = app.world.order[last].clone();
+        let spawned = app
+            .history
+            .iter()
+            .position(|e| matches!(&e.kind, Kind::Spawn { id: i, .. } if *i == id))
+            .expect("spawn event");
+        app.follow = false;
+        app.selected = last;
+        // Before the agent exists the selection is clamped...
+        assert!(app.seek(spawned));
+        assert!(!app.world.order.contains(&id));
+        assert!(app.selected < app.world.order.len());
+        // ...and a second seek that still misses it keeps remembering it.
+        assert!(app.seek(spawned / 2));
+        assert!(app.seek(n));
+        assert_eq!(app.world.order[app.selected], id);
+        // Choosing another agent drops the memory.
+        app.seek(spawned);
+        app.select(0);
+        app.seek(n);
+        assert_ne!(app.world.order[app.selected], id);
+    }
+
+    #[test]
+    fn following_selection_is_not_pinned_by_a_seek() {
+        let mut app = loaded(5, 30);
+        let n = app.history.len();
+        assert!(app.seek(n));
+        assert!(app.follow);
+        app.selected = app.world.order.len() - 1;
+        assert!(app.seek(1));
+        assert!(app.seek(n));
+        assert!(app.seek_sel.is_none());
+        assert!(app.selected < app.world.order.len());
+    }
+
+    #[test]
+    fn seek_on_an_empty_session_does_nothing() {
+        for mode in [Mode::Replay, Mode::Live] {
+            let mut app = App::new(Box::new(NoEvents), mode, "root", "t");
+            app.pausable = true;
+            assert!(!app.seek(0));
+            assert!(!app.seek(5));
+            assert!(!app.jump(1));
+            assert!(!app.jump(-1));
+            assert!(!app.step_back());
+            app.tick(1.0 / 30.0);
+            assert_eq!(app.span(), None);
+            assert_eq!(app.position_ts(), 0);
+            assert_eq!(app.timeline_col(123, 10), 0);
+            assert_eq!(app.timeline_col(123, 0), 0);
+            assert_eq!(app.density(4), [0, 0, 0, 0]);
+            assert!(app.density(0).is_empty());
+            assert_eq!(state(&app), (0, 1, 0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn jumps_cross_the_session_and_never_stay_in_dead_time() {
+        let mut app = App::new(Box::new(Fixed(stalling())), Mode::Replay, "s", "s");
+        app.paused = true;
+        let n = app.history.len();
+        let mut stops = vec![0];
+        while app.jump(1) {
+            assert!(app.cursor > *stops.last().unwrap());
+            stops.push(app.cursor);
+            assert!(stops.len() <= 2 * JUMP_PARTS as usize + 2, "{stops:?}");
+        }
+        assert!(app.at_end());
+        // The 40 minute gap is most of the session: one jump crosses it.
+        assert!(stops.len() >= 4 && stops.len() < 20, "{stops:?}");
+        assert!(stops.contains(&(n - 2)), "stops before the gap: {stops:?}");
+        // Back again: every jump undoes at least one timestamp.
+        let mut back = 0;
+        while app.jump(-1) {
+            back += 1;
+            assert!(back < n, "no progress");
+        }
+        assert_eq!(app.cursor, 0);
+        assert_eq!(state(&app), (0, 1, 0, 0, 0));
+        // A jump lands on whole timestamps: both spawns share the first.
+        assert!(app.jump(1));
+        assert!(app.cursor >= 2);
+    }
+
+    #[test]
+    fn live_sessions_do_not_seek_and_the_demo_pauses_into_a_replay() {
+        let mut live = App::new(Box::new(DemoSource::new(2)), Mode::Live, "d", "d");
+        for _ in 0..300 {
+            live.tick(1.0 / 30.0);
+        }
+        let before = state(&live);
+        assert!(!live.seek(3));
+        assert!(!live.jump(-1));
+        assert!(live.mode == Mode::Live);
+        assert_eq!(state(&live), before);
+        live.pausable = true;
+        // Forwards there is nowhere to go, so the demo stays live.
+        assert!(!live.jump(1));
+        assert!(live.mode == Mode::Live);
+        assert!(live.jump(-1));
+        assert!(live.mode == Mode::Replay && live.paused);
+        assert!(live.cursor < before.0);
+        assert_eq!(state(&live), fresh(&live, live.cursor));
+    }
+
+    #[test]
+    fn density_counts_every_event_once() {
+        let mut app = loaded(4, 20);
+        let n = app.history.len() as u32;
+        for cols in [1, 7, 50, 400] {
+            assert_eq!(app.density(cols).len(), cols);
+            assert_eq!(app.density(cols).iter().sum::<u32>(), n, "cols={cols}");
+        }
+        let (start, end) = app.span().unwrap();
+        assert_eq!(app.timeline_col(start, 50), 0);
+        assert_eq!(app.timeline_col(end, 50), 49);
+        assert_eq!(app.timeline_col(i64::MIN, 50), 0);
+        assert_eq!(app.timeline_col(i64::MAX, 50), 49);
     }
 
     #[test]
