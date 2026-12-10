@@ -56,8 +56,8 @@ struct ErrorPoint {
 /// running at that point. `running` follows the rules of `World::apply` for
 /// which ids are agents and which of them are running, so that a failed
 /// background task that is not an agent, or a repeated notification, is no
-/// stop; `error_points_are_the_error_lines_the_world_writes` holds the two
-/// together. Health flags (loop, error streak, stall) are not errors here:
+/// stop; `error_scan_matches_the_world_on_random_sessions` compares the
+/// two on thousands of seeded random sequences. Health flags (loop, error streak, stall) are not errors here:
 /// see `App::jump_error`.
 struct ErrorScan {
     /// Events scanned so far.
@@ -168,7 +168,13 @@ pub struct App {
     density: (usize, Vec<u32>),
     errors: ErrorScan,
     /// A short message for the footer, and the app-clock time it expires.
-    notice: Option<(String, f64)>,
+    /// Whether it describes the position the view stands at: such a notice
+    /// goes when the cursor moves.
+    notice: Option<(String, f64, bool)>,
+    /// The index of the error the last jump landed just after, while the
+    /// cursor has not moved since. `X` skips it, so that it goes back past
+    /// it; an error the view merely stands after is still reachable.
+    last_jump: Option<usize>,
 }
 
 impl App {
@@ -207,6 +213,7 @@ impl App {
             density: (0, Vec::new()),
             errors: ErrorScan::new(),
             notice: None,
+            last_jump: None,
         };
         if mode == Mode::Live {
             app.jump_to_end();
@@ -236,6 +243,7 @@ impl App {
     }
 
     pub fn restart(&mut self) {
+        self.leave_position();
         self.world = World::new(&self.root_label);
         self.cursor = 0;
         self.vt = self.history.first().map(|e| e.ts as f64).unwrap_or(0.0);
@@ -257,6 +265,7 @@ impl App {
     /// Apply the event at the cursor and move past it. Returns whether it
     /// wrote a line to the event stream.
     fn apply_next(&mut self, animate: bool) -> bool {
+        self.leave_position();
         let ev = &self.history[self.cursor];
         let seq = self.world.log_seq;
         self.world.apply(ev, animate);
@@ -377,6 +386,7 @@ impl App {
 
     /// Rebuild the world from the start up to (not including) event `target`.
     fn rebuild(&mut self, target: usize) {
+        self.leave_position();
         self.world = World::new(&self.root_label);
         self.cursor = 0;
         self.advance(target);
@@ -549,16 +559,19 @@ impl App {
     ///
     /// The jump lands just after the error event, pauses (the demo pauses
     /// into a replay), stops following so the selection stays on that agent,
-    /// and puts the event stream at its tail, where the error line is. The
-    /// next error is the first one not applied yet; the previous one is the
-    /// last one before the event the view stands on. Whatever happens, a
+    /// and puts the event stream at its tail, the state at that point (a
+    /// health line may follow the error line, and a stream filter may hide
+    /// it). The next error is the first one not applied yet; the previous one
+    /// is the last one applied, except the one the last jump landed on, so
+    /// from the end of a session whose last event is an error, `X` lands on
+    /// that error in place. Whatever happens, a
     /// notice says so in the footer: which error this is, or why there was
     /// nothing to jump to (no errors, none further in that direction, or a
     /// live session, which cannot seek). Returns whether the position
     /// changed.
     pub fn jump_error(&mut self, dir: i32) -> bool {
         if !self.can_step() {
-            self.set_notice("live session: r replays it, then x X jump to errors");
+            self.set_hint("live session: r replays it, then x X jump to errors");
             return false;
         }
         self.errors.scan(&self.history);
@@ -572,11 +585,21 @@ impl App {
         let pick = if dir > 0 {
             points.iter().position(|p| p.index >= at)
         } else {
-            points.iter().rposition(|p| p.index + 1 < at)
+            // The error the view stands just after counts, unless the last
+            // jump brought it here: then it is the one to go back past.
+            points
+                .iter()
+                .rposition(|p| p.index < at && Some(p.index) != self.last_jump)
         };
         let Some(k) = pick else {
             let which = if dir > 0 { "after" } else { "before" };
-            self.set_notice(&format!("no error {which} this point ({total} in session)"));
+            // A live view (the demo) may still get one.
+            let text = if dir > 0 && self.mode == Mode::Live {
+                format!("no error after this point yet ({total} so far)")
+            } else {
+                format!("no error {which} this point ({total} in session)")
+            };
+            self.set_notice(&text);
             return false;
         };
         let (index, agent, failed) = (points[k].index, points[k].agent.clone(), points[k].failed);
@@ -594,17 +617,40 @@ impl App {
         } else {
             format!("tool error in {name}")
         };
-        self.set_notice(&format!("error {} of {total}: {what}", k + 1));
+        // A filter shows only matching lines, and may not show this one.
+        let hint = if self.filtering() {
+            " (stream filter may hide the line)"
+        } else {
+            ""
+        };
+        self.set_notice(&format!("error {} of {total}: {what}{hint}", k + 1));
+        self.last_jump = Some(index);
         moved
     }
 
+    /// Show `text` in the footer. It describes the position the view stands
+    /// at and goes when the cursor moves.
     fn set_notice(&mut self, text: &str) {
-        self.notice = Some((text.to_string(), self.clock + NOTICE_SECS));
+        self.notice = Some((text.to_string(), self.clock + NOTICE_SECS, true));
+    }
+
+    /// Like `set_notice`, for text that does not depend on the position.
+    fn set_hint(&mut self, text: &str) {
+        self.notice = Some((text.to_string(), self.clock + NOTICE_SECS, false));
+    }
+
+    /// The cursor is about to move: whatever described the old position,
+    /// the notice and the memory of the last jump, no longer does.
+    fn leave_position(&mut self) {
+        self.last_jump = None;
+        if self.notice.as_ref().is_some_and(|n| n.2) {
+            self.notice = None;
+        }
     }
 
     /// The notice to show in the footer, if one is still current.
     pub fn notice(&self) -> Option<&str> {
-        let (text, until) = self.notice.as_ref()?;
+        let (text, until, _) = self.notice.as_ref()?;
         (self.clock < *until).then_some(text.as_str())
     }
 
@@ -2483,6 +2529,251 @@ mod tests {
             .map(|p| (p.index, p.agent.as_str(), p.failed))
             .collect();
         assert_eq!(points, [(5, "a", false), (8, "b", true)]);
+    }
+
+    /// A xorshift generator, so that the random tests need no dependency
+    /// and give the same sequences every run.
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    /// A random session over a few ids: finishes before spawns, duplicate
+    /// spawns, repeated finishes, failures of ids never spawned, parents
+    /// that are not spawned yet, the root failing, the empty id, and
+    /// timestamps out of order.
+    fn random_events(rng: &mut Xorshift) -> Vec<Event> {
+        let ids = ["main", "a", "b", "c", "ghost", ""];
+        let n = 1 + rng.below(30);
+        (0..n)
+            .map(|_| {
+                let id = rng.pick(&ids).to_string();
+                let kind = match rng.below(9) {
+                    0 | 1 => Kind::Spawn {
+                        id,
+                        parent: rng.pick(&ids).to_string(),
+                        agent_type: "t".into(),
+                        label: "l".into(),
+                    },
+                    2 | 3 => Kind::Finish {
+                        id,
+                        ok: rng.below(3) == 0,
+                        tokens: None,
+                    },
+                    4 | 5 => Kind::ToolError { agent: id },
+                    6 => Kind::Tool {
+                        agent: id,
+                        tool: "probe".into(),
+                        detail: String::new(),
+                        key: rng.below(3) as u64,
+                    },
+                    7 => Kind::Text {
+                        agent: id,
+                        text: "t".into(),
+                    },
+                    _ => Kind::Prompt {
+                        agent: id,
+                        text: "p".into(),
+                    },
+                };
+                Event {
+                    ts: 1_700_000_000_000 + rng.below(40) as i64 * 500,
+                    kind,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn error_scan_matches_the_world_on_random_sessions() {
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+        let mut with_errors = 0;
+        for round in 0..4000 {
+            let history = random_events(&mut rng);
+            let mut scan = ErrorScan::new();
+            // Fed in random slices, as when events arrive over time.
+            let mut upto = 0;
+            while upto < history.len() {
+                upto = (upto + 1 + rng.below(6)).min(history.len());
+                scan.scan(&history[..upto]);
+            }
+            let points: Vec<usize> = scan.points.iter().map(|p| p.index).collect();
+            assert_eq!(points, error_lines(&history), "round {round}: {history:?}");
+            with_errors += usize::from(!points.is_empty());
+        }
+        assert!(
+            with_errors > 2000,
+            "the sequences hold errors: {with_errors}"
+        );
+    }
+
+    #[test]
+    fn x_reaches_the_error_the_view_stands_just_after() {
+        let t0 = 1_700_000_000_000;
+        let spawn = |id: &str| Kind::Spawn {
+            id: id.into(),
+            parent: ROOT.into(),
+            agent_type: format!("type-{id}"),
+            label: "work".into(),
+        };
+        let kinds = vec![
+            spawn("a"),
+            spawn("b"),
+            Kind::Tool {
+                agent: "a".into(),
+                tool: "probe".into(),
+                detail: String::new(),
+                key: 1,
+            },
+            Kind::ToolError { agent: "a".into() },
+        ];
+        let events: Vec<Event> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| Event {
+                ts: t0 + i as i64 * 1_000,
+                kind,
+            })
+            .collect();
+        let mut app = replay_of(events);
+        app.seek(usize::MAX);
+        app.select(1); // `b`, not the agent that failed
+        assert_eq!(selected_id(&app), "b");
+        assert_eq!(app.cursor, 4);
+        // `X` lands on the error it stands just after, in place.
+        assert!(!app.jump_error(-1), "the position did not change");
+        assert_eq!(app.cursor, 4);
+        assert_eq!(selected_id(&app), "a");
+        assert!(app.paused && !app.follow);
+        assert_eq!(app.notice(), Some("error 1 of 1: tool error in type-a"));
+        // Now it is the one jumped to: nothing further back, and nothing
+        // moves.
+        assert!(!app.jump_error(-1));
+        assert_eq!(
+            app.notice(),
+            Some("no error before this point (1 in session)")
+        );
+        // After it there is none either.
+        assert!(!app.jump_error(1));
+        assert_eq!(
+            app.notice(),
+            Some("no error after this point (1 in session)")
+        );
+    }
+
+    #[test]
+    fn walking_back_from_the_end_visits_each_error_once() {
+        // Errors at 5 and 8 of `failing`, and one more as the last event.
+        let mut events = failing();
+        let ts = events.last().unwrap().ts + 1_000;
+        events.push(Event {
+            ts,
+            kind: Kind::ToolError { agent: "a".into() },
+        });
+        let last = events.len() - 1;
+        let mut app = replay_of(events);
+        app.seek(usize::MAX);
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            app.jump_error(-1);
+            visited.push(app.last_jump.expect("remembered"));
+        }
+        assert_eq!(visited, [last, 8, 5]);
+        assert!(!app.jump_error(-1));
+        assert_eq!(app.last_jump, Some(5), "nothing further back");
+        // Playing or seeking forgets the memory: the error is reachable again.
+        app.seek(usize::MAX);
+        assert_eq!(app.last_jump, None);
+        app.jump_error(-1);
+        assert_eq!(app.last_jump, Some(last));
+    }
+
+    #[test]
+    fn the_notice_goes_when_the_cursor_leaves_the_position() {
+        type Leave = fn(&mut App);
+        let leaves: [(&str, Leave); 6] = [
+            ("restart", |a| a.restart()),
+            ("seek", |a| {
+                a.seek(2);
+            }),
+            ("step forward", |a| {
+                a.step_forward();
+            }),
+            ("step back", |a| {
+                a.step_back();
+            }),
+            ("jump time", |a| {
+                a.jump(1);
+            }),
+            ("jump error", |a| {
+                a.jump_error(1);
+            }),
+        ];
+        for (name, leave) in leaves {
+            let mut app = replay_of(failing());
+            assert!(app.jump_error(1));
+            assert!(app.notice().is_some_and(|n| n.starts_with("error 1")));
+            leave(&mut app);
+            let stale = app.notice().is_some_and(|n| n.starts_with("error 1"));
+            assert!(!stale, "{name}: {:?}", app.notice());
+        }
+        // The jump to the next error replaces it with its own.
+        let mut app = replay_of(failing());
+        app.jump_error(1);
+        app.jump_error(1);
+        assert_eq!(app.notice(), Some("error 2 of 2: type-b failed"));
+        // Restart forgets the jump too.
+        app.restart();
+        assert_eq!(app.notice(), None);
+        assert_eq!(app.last_jump, None);
+    }
+
+    #[test]
+    fn the_notice_warns_when_a_stream_filter_may_hide_the_line() {
+        let mut app = replay_of(failing());
+        app.panes.query = "nothing like this".into();
+        app.jump_error(1);
+        let plain = app.notice().unwrap().to_string();
+        assert!(!plain.contains("filter"), "{plain}");
+        app.panes.filter = true;
+        app.jump_error(1);
+        assert_eq!(
+            app.notice(),
+            Some("error 2 of 2: type-b failed (stream filter may hide the line)")
+        );
+    }
+
+    #[test]
+    fn a_live_demo_says_none_yet_not_none() {
+        let mut demo = App::new(Box::new(Fixed(failing())), Mode::Live, "s", "s");
+        demo.pausable = true;
+        demo.tick(0.0);
+        assert!(!demo.jump_error(1));
+        assert_eq!(
+            demo.notice(),
+            Some("no error after this point yet (2 so far)")
+        );
+        // Once paused into a replay it is a plain fact.
+        assert!(demo.jump_error(-1));
+        assert!(!demo.jump_error(1));
+        assert_eq!(
+            demo.notice(),
+            Some("no error after this point (2 in session)")
+        );
     }
 
     #[test]
