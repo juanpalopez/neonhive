@@ -107,6 +107,11 @@ enum Command {
         /// Print JSON instead of Markdown.
         #[arg(long)]
         json: bool,
+        /// Add the audit trail: commands run, paths read and written, URLs
+        /// fetched and web searches, per agent. Off by default: a command
+        /// can hold a secret, so read the section before sharing the report.
+        #[arg(long)]
+        audit: bool,
     },
     /// Print two sessions side by side as Markdown or JSON, with the difference
     /// (B minus A) in agents, tokens, estimated cost, duration, tool calls and
@@ -178,8 +183,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(Command::Watch { session, opts }) = &args.command {
         std::process::exit(watch_session(session.as_deref(), opts));
     }
-    if let Some(Command::Report { session, json }) = &args.command {
-        return report(session.as_deref(), *json);
+    if let Some(Command::Report {
+        session,
+        json,
+        audit,
+    }) = &args.command
+    {
+        return report(session.as_deref(), *json, *audit);
     }
     if let Some(Command::Compare { a, b, json }) = &args.command {
         return print(compare_text(a, b, *json, &all_sessions())?);
@@ -252,7 +262,7 @@ fn open(path: &Path, info: Option<&SessionInfo>, args: &Args) -> App {
 const REPORT_SCAN: usize = 20;
 
 /// Prints a session report to stdout. No UI, no animation.
-fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
+fn report(session: Option<&Path>, json: bool, audit: bool) -> anyhow::Result<()> {
     let sessions = all_sessions();
     // A one-shot read: the file is taken as complete, last line included.
     let read = |p: &Path| source(p).poll_to_end();
@@ -285,10 +295,11 @@ fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
     let title = report_title(&path, info);
     let mut world = state::World::new(&title);
     report::load(&mut world, &events);
-    let text = if json {
-        report::json(&world)
-    } else {
-        report::markdown(&world)
+    let text = match (json, audit) {
+        (true, false) => report::json(&world),
+        (true, true) => report::json_with(&world, true),
+        (false, false) => report::markdown(&world),
+        (false, true) => report::markdown_with(&world, true),
     };
     print(text)
 }

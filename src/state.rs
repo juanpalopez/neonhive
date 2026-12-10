@@ -1,6 +1,6 @@
 //! World state: a reducer over the normalized event stream.
 
-use crate::event::{Event, Kind, Tokens, ROOT};
+use crate::event::{Access, Audit, Event, Kind, Tokens, ROOT};
 use crate::health::{self, Facts, Health, Tracker};
 use crate::pricing;
 use crate::util::clean;
@@ -16,6 +16,13 @@ pub const MAX_PAUSES: usize = 256;
 /// That holds the whole stream of most sessions; on the largest real sessions
 /// it is the last few hours. Appending is O(1) either way.
 const LOG_CAP: usize = 10_000;
+/// Distinct audit entries kept per agent and kind (read, write, execute,
+/// network), so 200 per agent in all and one busy kind never pushes another
+/// out. An entry is a kind, a count, a time and a target of at most
+/// [`Audit::TARGET_MAX`] chars: about 100 bytes for a typical path or
+/// command and under 700 at worst, so a full trail costs about 20 KB per
+/// agent, 140 KB at worst, however long the session runs.
+pub const AUDIT_CAP: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
@@ -47,6 +54,8 @@ pub struct Agent {
     pub last_text: String,
     pub last_tool: String,
     pub recent_tools: VecDeque<String>,
+    /// What the agent did on the machine. See [`AuditTrail`].
+    pub audit: AuditTrail,
     /// Loop, error-streak and stall counters. See [`crate::health`].
     pub health: Tracker,
     /// Finished at least once and then acted again.
@@ -88,6 +97,105 @@ impl Agent {
             0 => self.reported_tokens.unwrap_or(0),
             n => n,
         }
+    }
+}
+
+/// One thing an agent acted on: a file it read or wrote, a command it ran, a
+/// URL it fetched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditEntry {
+    pub access: Access,
+    pub target: String,
+    /// Tool calls that named this target with this kind.
+    pub count: u64,
+    /// Time of the latest of them.
+    pub last_ts: i64,
+}
+
+/// Per-agent audit trail: commands run, files read and written, URLs
+/// fetched, as classified by the source adapter. Bounded: at most
+/// [`AUDIT_CAP`] distinct entries of each kind are kept, a repeated target
+/// only raises a count, and when a kind is full its entry used longest ago
+/// is dropped (and counted in `dropped`). Targets one call named past
+/// [`Audit::TARGETS_MAX`] are never kept and are counted in `dropped` too.
+/// Call counts per kind are always complete; a call that did two kinds of
+/// thing (a command that also patched files) counts under both, and a call
+/// raises the count of each of its targets once.
+#[derive(Debug, Default)]
+pub struct AuditTrail {
+    /// Least recently used first.
+    entries: VecDeque<AuditEntry>,
+    /// Tool calls by kind, indexed by [`Access::index`].
+    calls: [u64; 5],
+    /// Entries dropped to stay within [`AUDIT_CAP`], plus targets left out
+    /// past [`Audit::TARGETS_MAX`] in one call.
+    pub dropped: u64,
+}
+
+impl AuditTrail {
+    fn record(&mut self, audit: &Audit, ts: i64) {
+        let mut any = false;
+        for (access, targets) in audit.parts() {
+            any = true;
+            let n = &mut self.calls[access.index()];
+            *n = n.saturating_add(1);
+            for target in targets {
+                self.note(access, target, ts);
+            }
+        }
+        if !any {
+            let n = &mut self.calls[Access::Other.index()];
+            *n = n.saturating_add(1);
+        }
+        self.dropped = self.dropped.saturating_add(audit.cut());
+    }
+
+    fn note(&mut self, access: Access, target: &str, ts: i64) {
+        let seen = self
+            .entries
+            .iter()
+            .position(|e| e.access == access && e.target == target);
+        let mut entry = match seen.and_then(|i| self.entries.remove(i)) {
+            Some(e) => e,
+            None => {
+                if self.of(access).count() >= AUDIT_CAP {
+                    // The least recently used entry of this kind.
+                    if let Some(i) = self.entries.iter().position(|e| e.access == access) {
+                        self.entries.remove(i);
+                        self.dropped = self.dropped.saturating_add(1);
+                    }
+                }
+                AuditEntry {
+                    access,
+                    target: target.to_string(),
+                    count: 0,
+                    last_ts: ts,
+                }
+            }
+        };
+        entry.count = entry.count.saturating_add(1);
+        entry.last_ts = ts;
+        self.entries.push_back(entry);
+    }
+
+    /// Tool calls of one kind, including calls whose entries were dropped.
+    pub fn calls(&self, access: Access) -> u64 {
+        self.calls[access.index()]
+    }
+
+    /// Entries kept, most recently used first.
+    pub fn recent(&self) -> impl Iterator<Item = &AuditEntry> {
+        self.entries.iter().rev()
+    }
+
+    /// Entries kept of one kind, most recently used first.
+    pub fn of(&self, access: Access) -> impl Iterator<Item = &AuditEntry> {
+        self.recent().filter(move |e| e.access == access)
+    }
+
+    /// Whether any tool call was recorded, of any kind (`Other` included).
+    pub fn has_calls(&self) -> bool {
+        self.calls.iter().any(|n| *n > 0)
     }
 }
 
@@ -318,6 +426,7 @@ impl World {
                     last_text: String::new(),
                     last_tool: String::new(),
                     recent_tools: VecDeque::new(),
+                    audit: AuditTrail::default(),
                     health: Tracker::default(),
                     resumed: false,
                     pauses: Vec::new(),
@@ -461,9 +570,11 @@ impl World {
                 tool,
                 detail,
                 key,
+                audit,
             } => {
                 let a = self.touch(agent, ts);
                 a.tools += 1;
+                a.audit.record(audit, ts);
                 a.last_tool = tool.clone();
                 a.health.on_call(tool, *key, ts);
                 let line = if detail.is_empty() {
@@ -666,7 +777,141 @@ mod tests {
             tool: "Bash".into(),
             detail: "ls".into(),
             key: 1,
+            audit: Audit::default(),
         }
+    }
+
+    fn audited(agent: &str, access: Access, target: &str) -> Kind {
+        Kind::Tool {
+            agent: agent.into(),
+            tool: "t".into(),
+            detail: String::new(),
+            key: 0,
+            audit: Audit::new(access, [target]),
+        }
+    }
+
+    #[test]
+    fn audit_trail_counts_repeats_and_keeps_kinds_apart() {
+        let mut w = World::new("proj");
+        w.apply(&ev(10, audited("a1", Access::Read, "a.rs")), false);
+        w.apply(&ev(20, audited("a1", Access::Write, "a.rs")), false);
+        w.apply(&ev(30, audited("a1", Access::Read, "a.rs")), false);
+        w.apply(&ev(40, audited("a1", Access::Execute, "ls")), false);
+        w.apply(&ev(50, tool("a1")), false); // classified as other
+        w.apply(
+            &ev(60, audited(ROOT, Access::Network, "https://e.org")),
+            false,
+        );
+        let t = &w.agents["a1"].audit;
+        let got: Vec<_> = t
+            .recent()
+            .map(|e| (e.access, e.target.as_str(), e.count, e.last_ts))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (Access::Execute, "ls", 1, 40),
+                (Access::Read, "a.rs", 2, 30),
+                (Access::Write, "a.rs", 1, 20),
+            ]
+        );
+        assert_eq!(t.calls(Access::Read), 2);
+        assert_eq!(t.calls(Access::Other), 1);
+        assert_eq!(t.of(Access::Write).count(), 1);
+        // Per agent: the root's entry is its own.
+        assert_eq!(w.agents[ROOT].audit.recent().count(), 1);
+        assert_eq!(w.agents["a1"].tools, 5);
+    }
+
+    #[test]
+    fn audit_trail_is_bounded_per_agent() {
+        let mut w = World::new("proj");
+        let n = AUDIT_CAP as i64 + 50;
+        for i in 0..n {
+            let cmd = format!("cmd {i}");
+            w.apply(&ev(i, audited(ROOT, Access::Execute, &cmd)), false);
+            // One target in steady use is never the one dropped.
+            w.apply(&ev(i, audited(ROOT, Access::Read, "kept.rs")), false);
+        }
+        let t = &w.agents[ROOT].audit;
+        assert_eq!(t.of(Access::Execute).count(), AUDIT_CAP);
+        assert_eq!(t.recent().count(), AUDIT_CAP + 1);
+        assert_eq!(t.dropped, 50);
+        // Counts stay complete; the oldest commands are the ones gone.
+        assert_eq!(t.calls(Access::Execute), n as u64);
+        assert_eq!(t.of(Access::Read).next().map(|e| e.count), Some(n as u64));
+        assert!(t.of(Access::Execute).all(|e| e.target != "cmd 0"));
+        assert!(t
+            .of(Access::Execute)
+            .any(|e| e.target == format!("cmd {}", n - 1)));
+    }
+
+    #[test]
+    fn one_busy_kind_never_pushes_another_out() {
+        let mut w = World::new("proj");
+        w.apply(&ev(1, audited(ROOT, Access::Execute, "make")), false);
+        for i in 0..250 {
+            let path = format!("f{i}.rs");
+            w.apply(&ev(2 + i, audited(ROOT, Access::Read, &path)), false);
+        }
+        let t = &w.agents[ROOT].audit;
+        assert_eq!(t.of(Access::Execute).next().map(|e| e.count), Some(1));
+        assert_eq!(t.of(Access::Read).count(), AUDIT_CAP);
+        assert_eq!(t.dropped, 250 - AUDIT_CAP as u64);
+    }
+
+    #[test]
+    fn a_call_of_two_kinds_counts_under_both() {
+        let mut w = World::new("proj");
+        let audit =
+            Audit::new(Access::Execute, ["sh p.sh"]).and(Audit::new(Access::Write, ["a.rs"]));
+        let kind = Kind::Tool {
+            agent: ROOT.into(),
+            tool: "t".into(),
+            detail: String::new(),
+            key: 0,
+            audit,
+        };
+        w.apply(&ev(1, kind), false);
+        let t = &w.agents[ROOT].audit;
+        assert_eq!(t.calls(Access::Execute), 1);
+        assert_eq!(t.calls(Access::Write), 1);
+        assert_eq!(t.calls(Access::Other), 0);
+        assert_eq!(t.recent().count(), 2);
+    }
+
+    fn tool_with(audit: Audit) -> Kind {
+        Kind::Tool {
+            agent: ROOT.into(),
+            tool: "t".into(),
+            detail: String::new(),
+            key: 0,
+            audit,
+        }
+    }
+
+    #[test]
+    fn one_call_counts_each_target_once() {
+        let mut w = World::new("proj");
+        // A patch naming a.rs in two hunks, or moving it onto itself.
+        let audit = Audit::new(Access::Write, ["a.rs", "a.rs", "b.rs"])
+            .and(Audit::new(Access::Write, ["a.rs"]));
+        w.apply(&ev(1, tool_with(audit)), false);
+        let t = &w.agents[ROOT].audit;
+        let counts: Vec<_> = t.recent().map(|e| (e.target.as_str(), e.count)).collect();
+        assert_eq!(counts, [("b.rs", 1), ("a.rs", 1)]);
+        assert_eq!(t.calls(Access::Write), 1);
+    }
+
+    #[test]
+    fn targets_past_the_per_call_limit_are_counted_as_dropped() {
+        let mut w = World::new("proj");
+        let files: Vec<String> = (0..40).map(|i| format!("f{i}.rs")).collect();
+        w.apply(&ev(1, tool_with(Audit::new(Access::Write, &files))), false);
+        let t = &w.agents[ROOT].audit;
+        assert_eq!(t.of(Access::Write).count(), Audit::TARGETS_MAX);
+        assert_eq!(t.dropped, 40 - Audit::TARGETS_MAX as u64);
     }
 
     fn usage(agent: &str, model: &str, input: u64, cache_read: u64) -> Kind {

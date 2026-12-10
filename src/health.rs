@@ -258,6 +258,7 @@ mod tests {
             tool: tool.into(),
             detail: detail.into(),
             key: str_hash64(&[tool, input]),
+            audit: Default::default(),
         }
     }
     /// A call whose display detail is its whole input.

@@ -438,7 +438,7 @@ impl Axis {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::Kind;
+    use crate::event::{Audit, Kind};
 
     #[test]
     fn the_model_and_the_app_depend_on_no_drawing_code() {
@@ -469,6 +469,7 @@ mod tests {
             tool: "Read".into(),
             detail: String::new(),
             key: 1,
+            audit: Audit::default(),
         };
         let spawn = Kind::Spawn {
             id: "a".into(),
@@ -501,6 +502,7 @@ mod tests {
             tool: "Read".into(),
             detail: String::new(),
             key: 1,
+            audit: Audit::default(),
         };
         let finish = Kind::Finish {
             id: "a".into(),

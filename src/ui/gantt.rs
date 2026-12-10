@@ -406,7 +406,7 @@ fn draw_bar(
 mod tests {
     use super::*;
     use crate::app::Mode;
-    use crate::event::{Event, Kind, Source};
+    use crate::event::{Audit, Event, Kind, Source};
     use crate::gantt::*;
     use crate::state::MAX_PAUSES;
     use ratatui::backend::TestBackend;
@@ -440,6 +440,7 @@ mod tests {
             tool: "Read".into(),
             detail: "a.rs".into(),
             key: at as u64,
+            audit: Audit::default(),
         };
         Event { ts: T0 + at, kind }
     }
@@ -762,6 +763,7 @@ mod tests {
                 tool: "Bash".into(),
                 detail: "ls".into(),
                 key: 7,
+                audit: Audit::default(),
             },
         }));
         let mut app = app(events);

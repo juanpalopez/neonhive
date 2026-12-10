@@ -34,6 +34,78 @@ pub fn clean(s: &str, max: usize) -> String {
     out
 }
 
+/// Like [`clean`] but keeps every printable character as it is, wide ones
+/// included: whitespace and control characters become one space, Unicode
+/// format characters (bidirectional controls, zero-width spaces and the
+/// like) are dropped, and the text is cut to `max` chars
+/// with an ellipsis. For text that is stored and compared; whatever draws it
+/// in a terminal still passes it through [`clean`] for the cell width.
+pub fn one_line(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    if max == 0 {
+        return out;
+    }
+    let mut n = 0;
+    let mut last_space = true;
+    for ch in s.chars() {
+        if is_format_char(ch) {
+            continue;
+        }
+        let c = if ch.is_whitespace() || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if c == ' ' && last_space {
+            continue;
+        }
+        last_space = c == ' ';
+        if n >= max {
+            out.pop();
+            out.push('…');
+            break;
+        }
+        out.push(c);
+        n += 1;
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// Unicode format characters (general category Cf, Unicode 15.1) that are
+/// invisible or nearly so and can hide or reorder text: the bidirectional
+/// controls (the "Trojan Source" set), the zero-width space, the soft
+/// hyphen, the byte order mark, the tag characters and the like. Not every
+/// Cf character: the zero-width joiner and non-joiner (U+200C, U+200D) and
+/// the visible Arabic signs (U+0600 to U+0605, U+06DD) are kept, because
+/// they change what a name is, and dropping them would make two different
+/// file names one.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
 /// One char, case-folded. Only the first char of a multi-char lowercase form is
 /// kept, so folding never changes a string's length in chars and match
 /// positions in the folded text are positions in the original.
@@ -191,6 +263,28 @@ mod tests {
         assert_eq!(clean("abcde", 5), "abcde");
         assert_eq!(clean("日本", 10), "··");
         assert_eq!(clean("anything", 0), "");
+    }
+
+    #[test]
+    fn one_line_keeps_wide_chars_and_drops_controls() {
+        assert_eq!(one_line("src/日本.rs", 20), "src/日本.rs");
+        assert_eq!(one_line("a\x1b[2J\u{9b}b\n\tc\u{7f}", 20), "a [2J b c");
+        assert_eq!(one_line("x\u{202E}y\u{2066}z", 20), "xyz");
+        assert_eq!(
+            one_line(
+                "a\u{200B}\u{FEFF}\u{00AD}\u{206A}\u{180E}\u{FFF9}\u{E0001}b",
+                20
+            ),
+            "ab"
+        );
+        // Joiners and visible Arabic signs are part of a name: kept, so two
+        // different names stay different.
+        assert_eq!(one_line("a\u{200D}b\u{200C}c", 20), "a\u{200D}b\u{200C}c");
+        assert_eq!(one_line("\u{0600}1\u{06DD}2", 20), "\u{0600}1\u{06DD}2");
+        assert_ne!(one_line("ab\u{200D}.rs", 20), one_line("ab.rs", 20));
+        assert_eq!(one_line("x\u{200E}y\u{200F}z", 20), "xyz");
+        assert_eq!(one_line("abcdefgh", 5), "abcd…");
+        assert_eq!(one_line("anything", 0), "");
     }
 
     #[test]

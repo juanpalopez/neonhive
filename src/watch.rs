@@ -330,6 +330,7 @@ mod tests {
                 tool: "Bash".into(),
                 detail: "ls".into(),
                 key,
+                audit: Default::default(),
             },
         )
     }

@@ -5,7 +5,7 @@
 //! new lines. The transcript format is not a documented contract, so parsing
 //! is tolerant: unknown lines and fields are skipped.
 
-use crate::event::{Event, Kind, Source, Tokens, ROOT};
+use crate::event::{tidy_command, tidy_path, Access, Audit, Event, Kind, Source, Tokens, ROOT};
 use crate::util::{clean, parse_ts, str_hash64};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -148,6 +148,10 @@ struct Tailer {
     /// Treat a last line without a newline as complete. See
     /// [`Source::poll_to_end`].
     to_end: bool,
+    /// Working directory of the first line that named one, and the home
+    /// directory: audit paths are shown relative to them.
+    cwd: String,
+    home: String,
 }
 
 impl Tailer {
@@ -162,6 +166,8 @@ impl Tailer {
             announced: false,
             counted: HashMap::new(),
             to_end: false,
+            cwd: String::new(),
+            home: std::env::var("HOME").unwrap_or_default(),
         }
     }
 
@@ -215,6 +221,11 @@ impl Tailer {
             .unwrap_or(self.last_ts);
         self.last_ts = ts;
         self.first_ts.get_or_insert(ts);
+        // The first one only: paths relative to a directory that changes
+        // mid-session could name two files with the same text.
+        if let (true, Some(cwd)) = (self.cwd.is_empty(), v["cwd"].as_str()) {
+            self.cwd = cwd.to_string();
+        }
         let agent = self.agent.clone();
         let mut push = |kind: Kind| out.push(Event { ts, kind });
 
@@ -304,6 +315,7 @@ impl Tailer {
                                     tool: name.to_string(),
                                     detail: tool_detail(name, input),
                                     key: call_key(name, input),
+                                    audit: audit(name, input, &self.cwd, &self.home),
                                 }),
                             }
                         }
@@ -440,6 +452,57 @@ fn tool_detail(name: &str, input: &Value) -> String {
             .find_map(|v| v.as_str().map(str::to_string))
     });
     clean(&s.unwrap_or_default(), 80)
+}
+
+/// What a tool call did on the machine: the one place that maps Claude Code
+/// tool names to a tool-neutral [`Access`]. A tool not named here (MCP tools
+/// included) is `Other`, and so is a known tool whose input lacks the field
+/// that says what it acted on.
+fn audit(name: &str, input: &Value, cwd: &str, home: &str) -> Audit {
+    let text = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str());
+    let path = |keys: &[&str]| text(keys).map(|p| tidy_path(p, cwd, home));
+    let (access, target) = match name {
+        "Read" | "NotebookRead" | "LS" => {
+            (Access::Read, path(&["file_path", "notebook_path", "path"]))
+        }
+        // A search reads files under a directory: the given one, the
+        // literal directory an absolute glob starts with, or the working
+        // directory. A `Grep` pattern matches file content, not paths.
+        "Grep" | "Glob" => {
+            let glob_dir = match (name, text(&["pattern"])) {
+                ("Glob", Some(p)) if p.starts_with('/') => Some(tidy_path(glob_dir(p), cwd, home)),
+                _ => None,
+            };
+            let dir = path(&["path"]).or(glob_dir);
+            (Access::Read, Some(dir.unwrap_or_else(|| ".".into())))
+        }
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+            (Access::Write, path(&["file_path", "notebook_path"]))
+        }
+        "Bash" => (
+            Access::Execute,
+            text(&["command"]).map(|c| tidy_command(c, home)),
+        ),
+        "WebFetch" => (Access::Network, text(&["url"]).map(str::to_string)),
+        "WebSearch" => return text(&["query"]).map_or_else(Audit::default, Audit::search),
+        _ => return Audit::default(),
+    };
+    match target {
+        Some(t) => Audit::new(access, [t]),
+        None => Audit::default(),
+    }
+}
+
+/// The directory a glob pattern starts with: everything before the first
+/// wildcard, up to its last `/`. `/` when nothing is left.
+fn glob_dir(pattern: &str) -> &str {
+    let literal = pattern
+        .find(['*', '?', '[', '{'])
+        .map_or(pattern, |i| &pattern[..i]);
+    match literal.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &literal[..i],
+    }
 }
 
 // ---------------------------------------------------------------- discovery
@@ -1024,6 +1087,177 @@ mod tests {
             got,
             vec!["usage main 35", "msg main>aaa Narrow scope", "error main"]
         );
+    }
+
+    /// `kind target|target` of every tool call, in order.
+    fn audits(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Kind::Tool { audit, .. } => Some(
+                    format!("{} {}", audit.access().name(), audit.targets().join("|"))
+                        .trim_end()
+                        .to_string(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One assistant line in `/work/proj` holding these tool calls.
+    fn calls(sec: u32, blocks: &[&str]) -> String {
+        format!(
+            r#"{{"type":"assistant","cwd":"/work/proj","timestamp":"{T}{sec:02}.000Z","message":{{"id":"m{sec}","content":[{}]}}}}"#,
+            blocks.join(",")
+        ) + "\n"
+    }
+
+    fn call(name: &str, input: &str) -> String {
+        format!(r#"{{"type":"tool_use","id":"x","name":"{name}","input":{input}}}"#)
+    }
+
+    #[test]
+    fn classifies_tool_calls_for_the_audit_trail() {
+        let s = Scratch::new("audit");
+        let blocks = [
+            call("Read", r#"{"file_path":"/work/proj/src/a.rs"}"#),
+            call("Grep", r#"{"pattern":"fn main"}"#),
+            call("Glob", r#"{"pattern":"*.rs","path":"/work/proj/tests"}"#),
+            call(
+                "Edit",
+                r#"{"file_path":"/work/proj/src/a.rs","old_string":"PRIVATE","new_string":"PRIVATE"}"#,
+            ),
+            call(
+                "Write",
+                r#"{"file_path":"/elsewhere/b.txt","content":"PRIVATE"}"#,
+            ),
+            call(
+                "NotebookEdit",
+                r#"{"notebook_path":"/work/proj/n.ipynb","new_source":"PRIVATE"}"#,
+            ),
+            call(
+                "Bash",
+                r#"{"command":"cargo test\n  --all","description":"Run the tests"}"#,
+            ),
+            call(
+                "WebFetch",
+                r#"{"url":"https://u:pw@example.org/p?token=PRIVATE","prompt":"PRIVATE"}"#,
+            ),
+            call("WebSearch", r#"{"query":"rust fmt"}"#),
+        ];
+        let blocks: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        s.append("s1.jsonl", &calls(1, &blocks));
+        let events = ClaudeSource::open(&s.main()).poll();
+        assert_eq!(
+            audits(&events),
+            vec![
+                "read src/a.rs",
+                "read .",
+                "read tests",
+                "write src/a.rs",
+                "write /elsewhere/b.txt",
+                "write n.ipynb",
+                "execute cargo test --all",
+                "network https://example.org/p",
+                "network search: rust fmt",
+            ]
+        );
+        // Only the target is kept: no file content, no fetch prompt.
+        assert!(!audits(&events).join(" ").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn paths_stay_relative_to_the_first_working_directory() {
+        let s = Scratch::new("audit-cwd");
+        // The session starts in /work/proj and later runs in /work/proj/sub:
+        // two different files must not end up with the same text.
+        s.append(
+            "s1.jsonl",
+            &calls(
+                1,
+                &[&call("Read", r#"{"file_path":"/work/proj/sub/a.rs"}"#)],
+            ),
+        );
+        let later = calls(
+            2,
+            &[&call("Read", r#"{"file_path":"/work/proj/sub/sub/a.rs"}"#)],
+        )
+        .replace("\"cwd\":\"/work/proj\"", "\"cwd\":\"/work/proj/sub\"");
+        s.append("s1.jsonl", &later);
+        let events = ClaudeSource::open(&s.main()).poll();
+        assert_eq!(audits(&events), ["read sub/a.rs", "read sub/sub/a.rs"]);
+    }
+
+    #[test]
+    fn commands_lose_the_home_path_and_globs_name_their_directory() {
+        let input = |j: &str| serde_json::from_str::<Value>(j).unwrap();
+        let a = |name, j: &str| {
+            let a = audit(name, &input(j), "/home/u/proj", "/home/u");
+            format!("{} {}", a.access().name(), a.targets().join("|"))
+        };
+        assert_eq!(
+            a(
+                "Bash",
+                r#"{"command":"cd /home/u/proj && cat /home/u/.ssh/config"}"#
+            ),
+            "execute cd ~/proj && cat ~/.ssh/config"
+        );
+        assert_eq!(a("Glob", r#"{"pattern":"/etc/**/*.conf"}"#), "read /etc");
+        assert_eq!(
+            a("Glob", r#"{"pattern":"/home/u/proj/src/*.rs"}"#),
+            "read src"
+        );
+        assert_eq!(
+            a("Glob", r#"{"pattern":"/home/u/notes/a.md"}"#),
+            "read ~/notes"
+        );
+        assert_eq!(a("Glob", r#"{"pattern":"/*.rs"}"#), "read /");
+        assert_eq!(
+            a("Glob", r#"{"pattern":"/etc/*","path":"/tmp"}"#),
+            "read /tmp"
+        );
+        assert_eq!(a("Glob", r#"{"pattern":"src/*.rs"}"#), "read .");
+        // A grep pattern is text to find, not a place to look.
+        assert_eq!(a("Grep", r#"{"pattern":"/etc/passwd"}"#), "read .");
+        assert_eq!(
+            a(
+                "WebSearch",
+                r#"{"query":"see https://a.example/x?q=1 c# ok"}"#
+            ),
+            "network search: see https://a.example/x?q=1 c# ok"
+        );
+    }
+
+    #[test]
+    fn unknown_tools_and_malformed_input_are_other() {
+        let s = Scratch::new("audit-other");
+        let long = format!(r#"{{"command":"echo {}"}}"#, "x".repeat(5_000));
+        let blocks = [
+            // Not a tool this adapter knows, whatever its input looks like.
+            call(
+                "mcp__files__read",
+                r#"{"file_path":"/etc/hosts","command":"ls"}"#,
+            ),
+            call("FutureTool", r#"{"url":"https://example.org"}"#),
+            // Known tools whose input is not what is expected.
+            call("Read", "{}"),
+            call("Read", r#"{"file_path":5}"#),
+            call("Bash", r#"{"command":["ls","-la"]}"#),
+            call("Write", r#""not an object""#),
+            call("WebFetch", "null"),
+            r#"{"type":"tool_use","id":"y"}"#.to_string(),
+            // A huge command is cut, not dropped.
+            call("Bash", &long),
+        ];
+        let blocks: Vec<&str> = blocks.iter().map(String::as_str).collect();
+        s.append("s1.jsonl", &calls(1, &blocks));
+        s.append("s1.jsonl", "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"comm\n");
+        let events = ClaudeSource::open(&s.main()).poll();
+        let got = audits(&events);
+        assert_eq!(got.len(), 9, "{got:?}");
+        assert!(got[..8].iter().all(|a| a == "other"), "{got:?}");
+        assert!(got[8].starts_with("execute echo xxx"));
+        assert_eq!(got[8].chars().count(), "execute ".len() + Audit::TARGET_MAX);
     }
 
     #[test]

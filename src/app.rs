@@ -1799,6 +1799,7 @@ fn separate(order: &[String], pos: &mut HashMap<String, (f32, f32)>, space: &Spa
 mod tests {
     use super::*;
     use crate::demo::DemoSource;
+    use crate::event::Audit;
     use crate::state::LogKind;
 
     fn spawn(world: &mut World, id: &str, parent: &str, ts: i64) {
@@ -1875,6 +1876,7 @@ mod tests {
             tool: "Bash".into(),
             detail: "ls".into(),
             key,
+            audit: Default::default(),
         };
         world.apply(&Event { ts, kind }, false);
     }
@@ -2667,6 +2669,7 @@ mod tests {
             tool: "Read".into(),
             detail: format!("f{n}"),
             key: n as u64,
+            audit: Default::default(),
         };
         let mut evs = vec![
             Event {
@@ -3095,6 +3098,7 @@ mod tests {
             tool: "probe".into(),
             detail: String::new(),
             key,
+            audit: Audit::default(),
         };
         let fail = |id: &str| Kind::Finish {
             id: id.into(),
@@ -3266,6 +3270,7 @@ mod tests {
                         tool: "probe".into(),
                         detail: String::new(),
                         key: rng.below(3) as u64,
+                        audit: Audit::default(),
                     },
                     7 => Kind::Text {
                         agent: id,
@@ -3324,6 +3329,7 @@ mod tests {
                 tool: "probe".into(),
                 detail: String::new(),
                 key: 1,
+                audit: Audit::default(),
             },
             Kind::ToolError { agent: "a".into() },
         ];
