@@ -55,58 +55,93 @@ fn put(buf: &mut Buffer, x: usize, y: u16, ch: char, style: Style) {
 
 /// The axis row: a rule with a `≈` at every cut and the length cut beside
 /// it (in short form when the full one does not fit), and elapsed-time
-/// ticks in every piece between cuts wherever they fit.
+/// ticks in every piece between cuts wherever they fit. A piece with room
+/// for one tick only also gives its end time at its right edge.
+///
+/// Every label has a free cell of rule on each side, except that a cut's
+/// label touches its own marker: so no label ever touches a marker that is
+/// not its own, and none runs into another label.
 fn axis_row(axis: &Axis) -> Vec<(char, Style)> {
     let cols = axis.cols;
     let mut row = vec![('─', fg(fx::DIM)); cols];
     let mut free = vec![true; cols];
-    // Write `text` at `at` if it fits on free cells with one more free cell
-    // after it, so two labels never run together.
-    let write = |row: &mut Vec<(char, Style)>, free: &mut Vec<bool>, at: usize, text: &str| {
-        let n = text.chars().count();
-        let fits = at + n <= cols && (at..(at + n + 1).min(cols)).all(|c| free[c]);
-        // A tick also keeps a free cell before it, off the label of a cut.
-        let fits = fits && (!text.starts_with('┬') || at == 0 || free[at - 1]);
-        if fits {
-            for (i, ch) in text.chars().enumerate() {
-                row[at + i] = (ch, fg(fx::TEXT));
-                free[at + i] = false;
+    // Write `text` at `at` if it fits on free cells, with a free cell (or
+    // the end of the row) before it unless `own` is `Before`, and after it
+    // unless `own` is `After`: the side its own marker is on.
+    let write =
+        |row: &mut Vec<(char, Style)>, free: &mut Vec<bool>, at: usize, text: &str, own: Side| {
+            let n = text.chars().count();
+            let fits = at + n <= cols
+                && (at..at + n).all(|c| free[c])
+                && (own == Side::Before || at == 0 || free[at - 1])
+                && (own == Side::After || at + n == cols || free[at + n]);
+            if fits {
+                for (i, ch) in text.chars().enumerate() {
+                    row[at + i] = (ch, fg(fx::TEXT));
+                    free[at + i] = false;
+                }
             }
-        }
-        fits
-    };
+            fits
+        };
     for (c, _) in axis.gaps() {
         row[c] = (GAP_GLYPH, bold(fx::YELLOW));
         free[c] = false;
     }
-    for (c, ms) in axis.gaps() {
-        // Right of the marker, else left of it; the full label, else the
-        // short one, else only the marker (the panel title gives the total).
-        for text in [format!("{} cut", fmt_dur(ms)), fmt_short(ms)] {
-            let n = text.chars().count();
-            if write(&mut row, &mut free, c + 1, &text)
-                || (c > n && write(&mut row, &mut free, c - n - 1, &text))
-            {
-                break;
-            }
-        }
-    }
+    // Right of the marker, else (after the ticks, which give a piece its
+    // scale) left of it; the full label, else the short one, else only the
+    // marker (the panel title gives the total).
+    let labels = |ms: i64| [format!("{} cut", fmt_dur(ms)), fmt_short(ms)];
+    let left: Vec<(usize, i64)> = axis
+        .gaps()
+        .filter(|&(c, ms)| {
+            !labels(ms)
+                .iter()
+                .any(|text| write(&mut row, &mut free, c + 1, text, Side::Before))
+        })
+        .collect();
     // Each piece between cuts has its own scale, so each gets its own
     // ticks, from its first free column on.
     let mut last = String::new();
     for s in axis.segs.iter().filter(|s| !s.gap) {
         let mut c = s.c0;
+        let mut ticks = 0;
         while c < s.c0 + s.cols {
             let text = format!("┬{}", fmt_dur(axis.time_at(c) - axis.start));
-            if text != last && write(&mut row, &mut free, c, &text) {
+            if text != last && write(&mut row, &mut free, c, &text, Side::Neither) {
                 last = text;
+                ticks += 1;
                 c += TICK_COLS;
             } else {
                 c += 1;
             }
         }
+        // One tick gives no scale: add the end of the piece at its right
+        // edge, which may touch the cut that follows (`┤` closes it).
+        if ticks == 1 {
+            let text = format!("{}┤", fmt_dur(s.t1 - axis.start));
+            let n = text.chars().count();
+            if let Some(at) = (s.c0 + s.cols).checked_sub(n) {
+                write(&mut row, &mut free, at, &text, Side::After);
+            }
+        }
+    }
+    for (c, ms) in left {
+        for text in labels(ms) {
+            let n = text.chars().count();
+            if c >= n && write(&mut row, &mut free, c - n, &text, Side::After) {
+                break;
+            }
+        }
     }
     row
+}
+
+/// Which side of a label its own marker is on, where it needs no free cell.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Before,
+    After,
+    Neither,
 }
 
 /// The label of a row, exactly `width` cells: selection mark, status glyph,
@@ -147,7 +182,14 @@ fn label(world: &World, row: &Row, selected: bool, ran: i64, width: usize) -> Ve
     };
     let mut out: Vec<(char, Style)> = Vec::with_capacity(width);
     let mark = if selected { '▶' } else { ' ' };
-    out.extend([(mark, bold(fx::CYAN)), (' ', fg(fx::DIM))]);
+    out.push((mark, bold(fx::CYAN)));
+    // Some of its stops were not kept: its bar and RAN count them as
+    // running (see `Agent::pauses`).
+    if a.dropped_pauses > 0 {
+        out.push((MERGED_GLYPH, bold(fx::YELLOW)));
+    } else {
+        out.push((' ', fg(fx::DIM)));
+    }
     out.extend([(glyph, fg(status_color)), (' ', fg(fx::DIM))]);
     out.extend(indent.chars().map(|c| (c, fg(fx::DIM))));
     out.extend(name.chars().map(|c| (c, name_style)));
@@ -160,6 +202,12 @@ fn label(world: &World, row: &Row, selected: bool, ran: i64, width: usize) -> Ve
     out.truncate(width);
     out
 }
+
+/// Marks a row whose agent had more stops than are kept: some stopped time
+/// is drawn and counted as running.
+const MERGED_GLYPH: char = '*';
+/// Leads the legend when a row has [`MERGED_GLYPH`].
+const MERGED_LEGEND: &str = " * some stops not kept: running time overstated ";
 
 const LEGEND: &str = " █▶ running  ▓ done  ▒✖ failed  ░ idle  ╌ stopped, resumed later  \
 ▲ flagged  ≈ quiet time cut  ▎ under one column";
@@ -196,7 +244,7 @@ fn title_parts(
     let peak = (peak > 0).then(|| {
         take([
             format!(" peak active subagents: {peak} "),
-            format!(" peak {peak} active "),
+            format!(" peak {peak} subagents "),
         ])
     });
     let mut right = vec![(1, Span::styled(" t graph ", fg(fx::DIM)))];
@@ -274,7 +322,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
         buf.set_stringn(inner.x + 4, inner.y + 3, msg, width - 4, fg(fx::DIM));
     }
     if legend {
-        buf.set_stringn(inner.x, inner.bottom() - 1, LEGEND, width, fg(fx::DIM));
+        let (mut x, y) = (inner.x, inner.bottom() - 1);
+        if world.agents.values().any(|a| a.dropped_pauses > 0) {
+            x = buf
+                .set_stringn(x, y, MERGED_LEGEND, width, fg(fx::YELLOW))
+                .0;
+        }
+        let room = width.saturating_sub(usize::from(x - inner.x));
+        buf.set_stringn(x, y, LEGEND, room, fg(fx::DIM));
     }
 }
 
@@ -333,7 +388,7 @@ fn draw_bar(
         let run = bars.iter().position(|b| c >= b.c0 && c < b.c1);
         let (ch, style) = match run {
             Some(i) if bars[i].brief => ('▎', fg(color)),
-            Some(i) if i == last && c + 1 == end.c1 && c > end.c0 && cap.is_some() => {
+            Some(i) if i == last && c + 1 == end.c1 && cap.is_some() => {
                 (cap.unwrap_or(fill), bold(color))
             }
             Some(_) if gap => (GAP_GLYPH, fg(color)),
@@ -353,6 +408,7 @@ mod tests {
     use crate::app::Mode;
     use crate::event::{Event, Kind, Source};
     use crate::gantt::*;
+    use crate::state::MAX_PAUSES;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -731,10 +787,13 @@ mod tests {
             empty.panes.maximised = w % 2 == 1;
             frame(&mut empty, w, h);
         }
-        // A single event: all of the time is one instant.
+        // A single event: all of the time is one instant, so the main agent
+        // ran for no time and gets one thin cell.
         let mut one = app(vec![tool(0, ROOT)]);
         let text = frame(&mut one, 140, 40);
-        assert!(line(&text, "MAIN").contains('█'), "{text}");
+        let main = chart(&text, " MAIN", 32);
+        assert_eq!(main.matches('▎').count(), 1, "{text}");
+        assert!(!main.contains('█'), "{text}");
     }
 
     #[test]
@@ -981,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn every_cut_keeps_its_length_on_screen() {
+    fn the_total_cut_is_always_on_screen_and_each_cut_labelled_where_there_is_room() {
         let mut app = app(many_cuts());
         let total: i64 = (0..8).map(|k| (60 + k * 10) * MIN).sum();
         for (w, h) in [(100, 30), (60, 16), (140, 40), (200, 60)] {
@@ -1006,7 +1065,7 @@ mod tests {
         for (c, ms) in axis.gaps() {
             let label = fmt_short(ms);
             let after: String = row.chars().skip(c + 1).take(label.len()).collect();
-            let left = c.saturating_sub(label.len() + 1);
+            let left = c.saturating_sub(label.len());
             let before: String = row.chars().skip(left).take(label.len()).collect();
             assert!(after == label || before == label, "{c} {label}: {row}");
         }
@@ -1014,6 +1073,181 @@ mod tests {
         assert_eq!(fmt_short(35 * MIN), "35m");
         assert_eq!(fmt_short(40_000), "40s");
         assert_eq!(fmt_short(150 * 60 * MIN), "150h");
+        for cols in 6..220 {
+            labels_touch_only_their_own_cut(&axis_of(&app, cols));
+        }
+    }
+
+    /// Every text next to a `≈` on the axis row is that cut's own label, so
+    /// no label reads as belonging to its neighbour; the end of a piece
+    /// (`…┤`) may touch the cut after it.
+    fn labels_touch_only_their_own_cut(axis: &Axis) {
+        let row: Vec<char> = axis_row(axis).iter().map(|c| c.0).collect();
+        let text: String = row.iter().collect();
+        let word = |r: std::ops::Range<usize>| -> String { row[r].iter().collect() };
+        for (c, ms) in axis.gaps() {
+            let own = [format!("{} cut", crate::util::fmt_dur(ms)), fmt_short(ms)];
+            let plain = |ch: char| ch == '─' || ch == GAP_GLYPH;
+            if c + 1 < row.len() && !plain(row[c + 1]) {
+                let end = (c + 1..row.len())
+                    .find(|&i| plain(row[i]))
+                    .unwrap_or(row.len());
+                let w = word(c + 1..end);
+                assert!(own.contains(&w), "right of {c}: {w:?} in {text}");
+            }
+            if c > 0 && !plain(row[c - 1]) {
+                let from = (0..c).rev().find(|&i| plain(row[i])).map_or(0, |i| i + 1);
+                let w = word(from..c);
+                assert!(
+                    own.contains(&w) || w.ends_with('┤'),
+                    "left of {c}: {w:?} in {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_label_never_touches_another_cut() {
+        // 40 busy minutes, two quiet hours, 5 busy minutes, three quiet
+        // hours, one more minute.
+        let mut events: Vec<Event> = (0..=40).map(|m| tool(m * MIN, ROOT)).collect();
+        events.extend((0..=5).map(|m| tool((160 + m) * MIN, ROOT)));
+        events.extend((0..=1).map(|m| tool((345 + m) * MIN, ROOT)));
+        let mut app = app(events);
+        let text = frame(&mut app, 104, 16);
+        let head = line(&text, "AGENT  ");
+        assert_eq!(head.matches('≈').count(), 2, "{text}");
+        assert!(!head.contains("≈3h00"), "{text}");
+        for cols in 6..220 {
+            labels_touch_only_their_own_cut(&axis_of(&app, cols));
+        }
+        // With no room on either side, a cut is a bare marker.
+        let axis = Axis::new(
+            T0,
+            T0 + 300 * MIN,
+            &[
+                (T0 + 5 * MIN, T0 + 120 * MIN),
+                (T0 + 122 * MIN, T0 + 295 * MIN),
+            ],
+            12,
+        );
+        assert_eq!(axis.gaps().count(), 2, "{:?}", axis.segs);
+        labels_touch_only_their_own_cut(&axis);
+    }
+
+    #[test]
+    fn a_piece_with_one_tick_also_gives_its_end() {
+        // 130 minutes in 20 columns, a three-hour cut, one more minute:
+        // the first piece has room for one tick, and then its end.
+        let axis = Axis::new(T0, T0 + 311 * MIN, &[(T0 + 130 * MIN, T0 + 310 * MIN)], 22);
+        let row: String = axis_row(&axis).iter().map(|c| c.0).collect();
+        let first = axis.segs[0];
+        let piece: String = row.chars().skip(first.c0).take(first.cols).collect();
+        assert_eq!(piece, "┬00:00──────2:10:00┤", "{row}");
+        // In every piece with one tick, the end is there unless the cells
+        // it needs are taken.
+        let app = app(many_cuts());
+        for cols in 6..220 {
+            let axis = axis_of(&app, cols);
+            let row: Vec<char> = axis_row(&axis).iter().map(|c| c.0).collect();
+            for s in axis.segs.iter().filter(|s| !s.gap) {
+                let piece = &row[s.c0..s.c0 + s.cols];
+                if piece.iter().filter(|c| **c == '┬').count() != 1 || piece.contains(&'┤') {
+                    continue;
+                }
+                let n = crate::util::fmt_dur(s.t1 - axis.start).chars().count() + 2;
+                let room = s.cols >= n && piece[s.cols - n..].iter().all(|c| *c == '─');
+                assert!(!room, "{cols}: {}", row.iter().collect::<String>());
+            }
+        }
+    }
+
+    /// `a` works 5 s and stops 10 minutes, `cycles` times, then resumes
+    /// once more; `b` runs only inside `a`'s first stop.
+    fn stop_and_go(cycles: i64) -> Vec<Event> {
+        let mut events = vec![tool(0, ROOT), spawn(0, "a", ROOT)];
+        let mut t = 0;
+        for k in 0..cycles {
+            events.push(finish(t + 5_000, "a", true));
+            if k == 0 {
+                events.push(spawn(t + MIN, "b", ROOT));
+                events.push(finish(t + 2 * MIN, "b", true));
+            }
+            t += 5_000 + 10 * MIN;
+            events.push(tool(t, "a"));
+        }
+        events
+    }
+
+    #[test]
+    fn many_stops_draw_as_stopped_and_count_the_true_peak() {
+        let mut app = app(stop_and_go(40));
+        app.selected = 0;
+        let a = &app.world.agents["a"];
+        assert_eq!((a.pauses.len(), a.dropped_pauses), (40, 0));
+        let text = frame(&mut app, 140, 40);
+        assert!(text.contains("peak active subagents: 1"), "{text}");
+        let row = line(&text, "└ type-a");
+        assert!(row.contains(" 03:20"), "{text}");
+        assert!(
+            !row.contains("│ *") && !text.contains("overstated"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_agent_with_dropped_stops_is_marked() {
+        let mut app = app(stop_and_go(MAX_PAUSES as i64 + 4));
+        app.selected = 0;
+        assert_eq!(app.world.agents["a"].dropped_pauses, 4);
+        assert_eq!(app.world.agents["b"].dropped_pauses, 0);
+        let text = frame(&mut app, 140, 40);
+        assert!(line(&text, "└ type-a").contains("│ *"), "{text}");
+        assert!(!line(&text, "└ type-b").contains("│ *"), "{text}");
+        assert!(
+            text.contains("* some stops not kept: running time overstated"),
+            "{text}"
+        );
+        for (w, h) in [(60, 16), (200, 60), (30, 10)] {
+            frame(&mut app, w, h);
+        }
+    }
+
+    #[test]
+    fn a_zero_length_run_in_a_one_instant_piece_is_thin() {
+        let at = T0 + 120 * MIN;
+        let axis = Axis::new(
+            T0,
+            T0 + 300 * MIN,
+            &[(T0 + 5 * MIN, at), (at, T0 + 295 * MIN)],
+            60,
+        );
+        let piece = axis
+            .segs
+            .iter()
+            .find(|s| !s.gap && s.t0 == at && s.t1 == at)
+            .copied()
+            .expect("a one-instant piece between the cuts");
+        let bar = axis.bar(at, at);
+        assert!(bar.brief, "{bar:?}");
+        assert_eq!((bar.c0, bar.c1), (piece.c0, piece.c0 + 1));
+    }
+
+    #[test]
+    fn a_one_cell_running_bar_has_its_cap() {
+        let app = app(vec![
+            tool(0, ROOT),
+            spawn(90_000, "r", ROOT),
+            tool(100_000, "r"),
+        ]);
+        let axis = Axis::new(T0, T0 + 100_000, &[], 10);
+        let r = &app.world.agents["r"];
+        let bar = axis.bar(r.spawned_ts, T0 + 100_000);
+        assert_eq!((bar.c0, bar.c1, bar.brief), (9, 10, false));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 1));
+        let row = Row { agent: r, depth: 1 };
+        draw_bar(&mut buf, 0, 0, &app.world, &row, &axis, false);
+        assert_eq!(buf[(9, 0)].symbol(), "▶");
     }
 
     #[test]
@@ -1106,6 +1340,19 @@ mod tests {
         assert!(text.contains("peak active subagents: 1"), "{text}");
         let row = line(&text, "└ type-a");
         assert!(row.contains("01:00") && row.contains('░'), "{text}");
+    }
+
+    #[test]
+    fn a_narrow_title_gives_the_short_peak() {
+        let axis = Axis::new(T0, T0 + MIN, &[], 40);
+        let text = |room| -> String {
+            title_parts(room, &axis, 3, None)
+                .iter()
+                .map(|(_, s)| s.content.to_string())
+                .collect()
+        };
+        assert!(text(80).contains("peak active subagents: 3"));
+        assert!(text(20).contains(" peak 3 subagents "), "{}", text(20));
     }
 
     #[test]

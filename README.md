@@ -423,6 +423,9 @@ Press `t`, or start with `--gantt`, to swap the graph for a Gantt chart: one row
 agent, subagents under the agent that spawned them, and a bar from when each started
 to when it finished (or to the current replay position while it is still running).
 An agent that finished and was later resumed shows `╌` for the time it was stopped.
+The last 256 stops of an agent are kept; past that, the shortest go, are drawn and
+counted as running, and the row gets a `*` before its status glyph, explained in the
+legend, so that its bar and `RAN` are known to be too long.
 It shows whether subagents really ran in parallel, which one a parent waited for, and
 where the time went. The panel title gives the peak: the most subagents active at
 the same moment, where an idle subagent counts only up to its last activity and a
@@ -444,10 +447,12 @@ skips dead time. The panel title gives the number of cuts and the total time cut
 or only the total in a short form such as `≈13h40 cut` when the panel is narrow; it
 is dropped only when even that does not fit. The axis labels each `≈` with the time
 it cut where there is room, in a short form such as `1h05` when the full one does not
-fit, and leaves the marker alone when neither does. Each stretch between two cuts has its
-own scale (a five-second stretch still gets a column), so compare widths only within
-one stretch; the ticks give elapsed time since the session started, in every
-stretch they fit in.
+fit, and leaves the marker alone when neither does. A label always touches its own `≈`
+and has a free cell on its other side, so it never reads as another cut's. Each
+stretch between two cuts has its own scale (a five-second stretch still gets a
+column), so compare widths only within one stretch; the ticks give elapsed time
+since the session started, in every stretch they fit in, and a stretch with room for
+only one tick also gives its end time at its right edge (`2:10:00┤`).
 
 ### Cost estimates
 

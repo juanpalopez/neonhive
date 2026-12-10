@@ -224,7 +224,8 @@ it is on, and the row scroll), the rows (`rows`: every agent followed by its
 subagents), selection stepping by row (`step`, which `App::select` uses, because
 rows are in tree order and the roster is in spawn order), each agent's run intervals
 (`runs`, from `Agent::pauses`, which `World` records when a finished agent acts
-again), the peak, and the time axis (`Axis`). All are pure functions of `World` and
+again, keeping the longest 256 and counting the rest in `Agent::dropped_pauses`,
+which the view marks on the row), the peak, and the time axis (`Axis`). All are pure functions of `World` and
 the events applied so far (`App::applied`), on the world clock, so a replay draws the
 same chart every run; it imports nothing from `app` or `ui`. `Axis` cuts long
 stretches with no events down to one marked column, the idea playback uses for dead

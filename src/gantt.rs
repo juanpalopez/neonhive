@@ -127,8 +127,11 @@ pub fn runs(a: &Agent, start: i64, now: i64) -> Vec<(i64, i64)> {
     let mut out = Vec::with_capacity(a.pauses.len() + 1);
     for &(stop, resume) in &a.pauses {
         let (stop, resume) = (at(stop), at(resume));
-        // A pause before a later spawn of the same id is not part of it.
+        // A pause that ends before a later spawn of the same id is not
+        // part of it; one the spawn falls inside delays the start to the
+        // resume.
         if stop < from {
+            from = from.max(resume);
             continue;
         }
         out.push((from, stop));
@@ -406,7 +409,9 @@ impl Axis {
         let (x0, x1) = (self.col(from, false), self.col(to.max(from), true));
         let c0 = (x0.round() as usize).min(self.cols);
         let c1 = (x1.round() as usize).min(self.cols);
-        if c1 > c0 {
+        // A run of no duration is always thin, even where it fills a piece
+        // of the axis that is itself one instant.
+        if c1 > c0 && to > from {
             return Bar {
                 c0,
                 c1,
@@ -486,5 +491,35 @@ mod tests {
         // Before the replay reaches the end: nothing past `now`.
         assert_eq!(runs(a, 0, 45), [(10, 20), (40, 45), (45, 45)]);
         assert_eq!(ran(&w, a, 0, 80), 30);
+    }
+
+    #[test]
+    fn a_spawn_dated_inside_an_earlier_pause_starts_at_the_resume() {
+        let mut w = World::new("t");
+        let tool = || Kind::Tool {
+            agent: "a".into(),
+            tool: "Read".into(),
+            detail: String::new(),
+            key: 1,
+        };
+        let finish = Kind::Finish {
+            id: "a".into(),
+            ok: true,
+            tokens: None,
+        };
+        let spawn = Kind::Spawn {
+            id: "a".into(),
+            parent: ROOT.into(),
+            agent_type: "x".into(),
+            label: String::new(),
+        };
+        for (ts, kind) in [(5, tool()), (100, finish), (200, tool()), (150, spawn)] {
+            w.apply(&Event { ts, kind }, false);
+        }
+        let a = &w.agents["a"];
+        assert_eq!((a.spawned_ts, a.pauses.clone()), (150, vec![(100, 200)]));
+        assert_eq!(runs(a, 0, 300), [(200, 300)]);
+        // A pause wholly before the spawn is still skipped.
+        assert_eq!(runs(a, 0, 300).len(), 1);
     }
 }
