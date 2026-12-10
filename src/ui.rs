@@ -195,11 +195,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 /// Marks the replay position on the timeline.
 const TIMELINE_HEAD: char = '┃';
+/// Brightness of an error column after the position, so the played part of
+/// the timeline still stands out.
+const TIMELINE_AHEAD: f32 = 0.55;
 
 /// The timeline: time since the session started, one column per equal slice
 /// of the session with a bar for how many events fall in it, and the session
 /// length. Columns before the position are bright, the position is
-/// `TIMELINE_HEAD`, the rest is dim.
+/// `TIMELINE_HEAD`, the rest is dim. A column with an error in it
+/// (`App::error_cols`) is red instead: the bar keeps its height.
 fn draw_timeline(buf: &mut Buffer, area: Rect, app: &mut App) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -216,6 +220,7 @@ fn draw_timeline(buf: &mut Buffer, area: Rect, app: &mut App) {
     } else {
         fx::YELLOW
     };
+    let errors = app.error_cols(cols);
     let counts = app.density(cols);
     let max = counts.iter().copied().max().unwrap_or(0).max(1);
     let mut spans = vec![Span::styled(left, bold(fx::TEXT))];
@@ -226,9 +231,14 @@ fn draw_timeline(buf: &mut Buffer, area: Rect, app: &mut App) {
             0 => 0,
             n => 1 + (f64::from(n) / f64::from(max)).sqrt().mul_add(6.0, 0.5) as usize,
         };
+        let error = errors.get(i) == Some(&true);
         let (ch, style) = match i.cmp(&head) {
-            std::cmp::Ordering::Less => (BARS[level.min(7)], fg(fx::CYAN)),
             std::cmp::Ordering::Equal => (TIMELINE_HEAD, bold(head_color)),
+            std::cmp::Ordering::Less if error => (BARS[level.min(7)], fg(fx::RED)),
+            std::cmp::Ordering::Less => (BARS[level.min(7)], fg(fx::CYAN)),
+            std::cmp::Ordering::Greater if error => {
+                (BARS[level.min(7)], fg(fx::RED.scale(TIMELINE_AHEAD)))
+            }
             std::cmp::Ordering::Greater => (BARS[level.min(7)], fg(fx::DIM)),
         };
         spans.push(Span::styled(ch.to_string(), style));
@@ -310,15 +320,22 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
         line.render(area, buf);
         return;
     }
-    // The step and jump keys do nothing in a live session, so they are not
-    // offered.
+    // The step, jump and error keys do nothing in a live session, so they
+    // are not offered.
     let step = if app.can_step() {
-        ". , step  { } jump  "
+        ". , step  { } jump  x X error  "
     } else {
         ""
     };
     let keys = format!(" ? help  tab focus  z full  ↑↓ select/scroll  / search  [ ] < > resize  f follow  c cost  space pause  {step}e captions  +/- speed  r replay  l live  esc back  q quit");
     let mut spans = Vec::new();
+    // First, so that it shows at any width.
+    if let Some(notice) = app.notice() {
+        spans.extend([
+            Span::styled(format!(" {notice} "), bold(fx::YELLOW)),
+            Span::styled("│", fg(fx::DIM)),
+        ]);
+    }
     if !p.query.is_empty() {
         let grep = if p.filter { "& all lines" } else { "& grep" };
         spans.extend([
@@ -1270,7 +1287,7 @@ fn split_chars(s: &str, n: usize) -> (&str, &str) {
     s.split_at(cut)
 }
 
-const HELP: [&str; 36] = [
+const HELP: [&str; 38] = [
     "tab / S-tab  focus next / previous panel",
     "z            full size focused panel, again",
     "             or esc to restore",
@@ -1295,6 +1312,8 @@ const HELP: [&str; 36] = [
     "             event (pauses a playing replay)",
     "{ }          replay or demo: jump back /",
     "             forward 1/20 of the session",
+    "x X          replay or demo: jump to next /",
+    "             previous error and its agent",
     "e            captions: explain each event",
     "+ / -        replay speed",
     "r            replay session from start",
@@ -1396,6 +1415,9 @@ mod tests {
         for w in (1..220).step_by(7) {
             // Every other width with the timeline (drawn when pausable).
             app.pausable = w % 2 == 0;
+            // A footer notice: the live hint, or nothing ahead in the demo.
+            app.jump_error(1);
+            assert!(app.notice().is_some());
             for h in (1..70).step_by(3) {
                 frame(&mut app, w, h);
                 app.tick(1.0 / 30.0);
@@ -1428,14 +1450,19 @@ mod tests {
         one.pausable = true;
         let mut replay = replay_app(30);
         for (k, w) in (1..220).step_by(7).enumerate() {
-            // Start, end, and jumps and steps in between.
-            match k % 5 {
+            // Start, end, and jumps, steps and error jumps in between.
+            match k % 7 {
                 0 => replay.seek(0),
                 1 => replay.seek(usize::MAX),
                 2 => replay.jump(-1),
                 3 => replay.step_back(),
+                4 => replay.jump_error(-1),
+                5 => replay.jump_error(1),
                 _ => replay.jump(1),
             };
+            // The notice of an error jump, on an empty session too.
+            empty.jump_error(1);
+            one.jump_error(-1);
             replay.captions = k % 2 == 0;
             replay.help = k % 3 == 0;
             replay.panes.maximised = k % 4 == 0;
@@ -1477,6 +1504,102 @@ mod tests {
         let mut live = busy_app();
         frame(&mut live, 140, 40);
         assert_eq!(head_col(&frame(&mut live, 140, 40), 40), None);
+    }
+
+    /// The frame as cells, for tests that look at colour.
+    fn cells(app: &mut App, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    /// Columns of the timeline row (above the footer, captions off) drawn
+    /// in `color`.
+    fn timeline_cols(buf: &Buffer, h: u16, color: Rgb) -> Vec<u16> {
+        (0..buf.area.width)
+            .filter(|&x| buf[(x, h - 2)].fg == color.c())
+            .collect()
+    }
+
+    #[test]
+    fn error_jump_shows_in_the_footer_the_inspector_and_the_timeline() {
+        for (w, h) in [(140, 40), (60, 16), (200, 60)] {
+            let mut app = replay_app(40);
+            frame(&mut app, w, h);
+            // At the start every error is ahead: dim red marks only.
+            let start = cells(&mut app, w, h);
+            let ahead = timeline_cols(&start, h, fx::RED.scale(TIMELINE_AHEAD));
+            assert!(!ahead.is_empty(), "{w}x{h}: the demo has errors");
+            assert!(timeline_cols(&start, h, fx::RED).is_empty());
+
+            assert!(app.jump_error(1));
+            app.tick(1.0 / 30.0);
+            let text = frame(&mut app, w, h);
+            let rows: Vec<&str> = text.lines().collect();
+            let footer = rows[h as usize - 1];
+            assert!(footer.starts_with(" error 1 of "), "{w}x{h}:\n{text}");
+            assert!(text.contains("PAUSED"), "{w}x{h}:\n{text}");
+            let head = head_col(&text, h).expect("timeline head") as u16;
+            assert!(head > 7, "{w}x{h}:\n{text}");
+            // The inspector is on the agent the error belongs to.
+            let agent = &app.world.agents[&app.world.order[app.selected]];
+            assert!(agent.errors > 0 || agent.status == Status::Failed);
+            if w >= SIDE_MIN_TERM_W {
+                assert!(text.contains("INSPECT"), "{w}x{h}:\n{text}");
+            }
+            // The first error is under the head now; the rest stay ahead.
+            let buf = cells(&mut app, w, h);
+            let still = timeline_cols(&buf, h, fx::RED.scale(TIMELINE_AHEAD));
+            assert!(still.iter().all(|&x| x > head), "{w}x{h}");
+            assert!(timeline_cols(&buf, h, fx::RED).iter().all(|&x| x < head));
+
+            // From the end every mark is bright, and there is nothing ahead.
+            app.seek(usize::MAX);
+            assert!(!app.jump_error(1));
+            let text = frame(&mut app, w, h);
+            let footer = text.lines().nth(h as usize - 1).unwrap();
+            assert!(footer.starts_with(" no error after this point"), "{text}");
+            let buf = cells(&mut app, w, h);
+            assert!(!timeline_cols(&buf, h, fx::RED).is_empty(), "{w}x{h}");
+            assert!(timeline_cols(&buf, h, fx::RED.scale(TIMELINE_AHEAD)).is_empty());
+        }
+        // A live session: the hint, and the usual keys after it.
+        let mut live = busy_app();
+        frame(&mut live, 140, 40);
+        live.jump_error(1);
+        let text = frame(&mut live, 140, 40);
+        let footer = text.lines().nth(39).unwrap();
+        assert!(footer.starts_with(" live session: r replays it"), "{text}");
+        assert!(footer.contains("│ ? help"), "{text}");
+    }
+
+    /// Frames for review: `cargo test error_frames -- --nocapture` prints a
+    /// replay after a jump to its first error, to its second, and at the end
+    /// of the session with nothing left to jump to.
+    #[test]
+    fn error_frames() {
+        for (w, h) in [(140, 40), (60, 16)] {
+            let mut app = replay_app(40);
+            frame(&mut app, w, h);
+            let mut shots = Vec::new();
+            for name in ["after x (first error)", "after x again (second error)"] {
+                assert!(app.jump_error(1));
+                for _ in 0..30 {
+                    app.tick(1.0 / 30.0);
+                }
+                shots.push((name, frame(&mut app, w, h)));
+            }
+            app.seek(usize::MAX);
+            app.jump_error(1);
+            for _ in 0..30 {
+                app.tick(1.0 / 30.0);
+            }
+            shots.push(("at the end, after x", frame(&mut app, w, h)));
+            for (name, f) in shots {
+                assert!(f.contains("error"), "{name}:\n{f}");
+                println!("--- {w}x{h} {name}\n{f}");
+            }
+        }
     }
 
     /// Frames for review: `cargo test timeline_frames -- --nocapture` prints

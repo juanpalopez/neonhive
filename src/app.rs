@@ -15,6 +15,8 @@ const JUMP_PARTS: i64 = 20;
 pub const BORN_SECS: f64 = 0.6;
 pub const DYING_SECS: f64 = 0.6;
 const PACKET_SECS: f32 = 0.9;
+/// How long a footer notice stays, in seconds of the app clock.
+const NOTICE_SECS: f64 = 4.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -36,6 +38,86 @@ pub struct Packet {
     pub to: String,
     pub t: f32,
     pub kind: PacketKind,
+}
+
+/// One stop for the error keys (`App::jump_error`).
+struct ErrorPoint {
+    /// Index of the event in the history.
+    index: usize,
+    /// The agent whose tool call failed, or the agent that failed.
+    agent: String,
+    /// A failed agent rather than a failed tool call.
+    failed: bool,
+}
+
+/// The errors in the history, found by one pass that continues where it
+/// stopped when events arrive. An error is an event the world shows as one:
+/// every `ToolError`, and a `Finish` that is not `ok` for an agent that is
+/// running at that point. `running` follows the rules of `World::apply` for
+/// which ids are agents and which of them are running, so that a failed
+/// background task that is not an agent, or a repeated notification, is no
+/// stop; `error_points_are_the_error_lines_the_world_writes` holds the two
+/// together. Health flags (loop, error streak, stall) are not errors here:
+/// see `App::jump_error`.
+struct ErrorScan {
+    /// Events scanned so far.
+    seen: usize,
+    /// Every agent id met so far, and whether it is running.
+    running: HashMap<String, bool>,
+    points: Vec<ErrorPoint>,
+}
+
+impl ErrorScan {
+    fn new() -> Self {
+        Self {
+            seen: 0,
+            running: HashMap::from([(ROOT.to_string(), true)]),
+            points: Vec::new(),
+        }
+    }
+
+    fn scan(&mut self, history: &[Event]) {
+        for (index, ev) in history.iter().enumerate().skip(self.seen) {
+            match &ev.kind {
+                Kind::ToolError { agent } => {
+                    self.running.entry(agent.clone()).or_insert(true);
+                    self.points.push(ErrorPoint {
+                        index,
+                        agent: agent.clone(),
+                        failed: false,
+                    });
+                }
+                Kind::Finish { id, ok, .. } => {
+                    if self.running.get(id) == Some(&true) {
+                        self.running.insert(id.clone(), false);
+                        if !ok {
+                            self.points.push(ErrorPoint {
+                                index,
+                                agent: id.clone(),
+                                failed: true,
+                            });
+                        }
+                    }
+                }
+                Kind::Spawn { id, parent, .. } => {
+                    for a in [parent, id] {
+                        self.running.entry(a.clone()).or_insert(true);
+                    }
+                }
+                Kind::Prompt { agent, .. } => {
+                    self.running.entry(agent.clone()).or_insert(true);
+                }
+                // Acting resumes a finished agent.
+                Kind::Message { from: agent, .. }
+                | Kind::Tool { agent, .. }
+                | Kind::Usage { agent, .. }
+                | Kind::Text { agent, .. } => {
+                    self.running.insert(agent.clone(), true);
+                }
+            }
+        }
+        self.seen = history.len();
+    }
 }
 
 pub struct App {
@@ -84,6 +166,9 @@ pub struct App {
     /// Events per timeline column, kept until the history grows or the
     /// number of columns changes: (events counted, counts).
     density: (usize, Vec<u32>),
+    errors: ErrorScan,
+    /// A short message for the footer, and the app-clock time it expires.
+    notice: Option<(String, f64)>,
 }
 
 impl App {
@@ -120,6 +205,8 @@ impl App {
             captions: false,
             pausable: false,
             density: (0, Vec::new()),
+            errors: ErrorScan::new(),
+            notice: None,
         };
         if mode == Mode::Live {
             app.jump_to_end();
@@ -448,6 +535,90 @@ impl App {
             self.density = (self.history.len(), counts);
         }
         &self.density.1
+    }
+
+    /// Jump to the next (`dir` > 0) or previous error and select the agent
+    /// involved, so the inspector shows its prompt and last output.
+    ///
+    /// An error is a failed tool call (`ToolError`) or a failed agent (a
+    /// `Finish` that is not `ok`, for an agent running at that point). Every
+    /// one is its own stop, in session order. Health flags are not stops:
+    /// a loop or a stall is a guess made from the clock and from counters,
+    /// not something the session recorded, a stall has no event to land on,
+    /// and an error streak is made of tool errors that are stops already.
+    ///
+    /// The jump lands just after the error event, pauses (the demo pauses
+    /// into a replay), stops following so the selection stays on that agent,
+    /// and puts the event stream at its tail, where the error line is. The
+    /// next error is the first one not applied yet; the previous one is the
+    /// last one before the event the view stands on. Whatever happens, a
+    /// notice says so in the footer: which error this is, or why there was
+    /// nothing to jump to (no errors, none further in that direction, or a
+    /// live session, which cannot seek). Returns whether the position
+    /// changed.
+    pub fn jump_error(&mut self, dir: i32) -> bool {
+        if !self.can_step() {
+            self.set_notice("live session: r replays it, then x X jump to errors");
+            return false;
+        }
+        self.errors.scan(&self.history);
+        let points = &self.errors.points;
+        let total = points.len();
+        if total == 0 {
+            self.set_notice("no errors in this session");
+            return false;
+        }
+        let at = self.cursor;
+        let pick = if dir > 0 {
+            points.iter().position(|p| p.index >= at)
+        } else {
+            points.iter().rposition(|p| p.index + 1 < at)
+        };
+        let Some(k) = pick else {
+            let which = if dir > 0 { "after" } else { "before" };
+            self.set_notice(&format!("no error {which} this point ({total} in session)"));
+            return false;
+        };
+        let (index, agent, failed) = (points[k].index, points[k].agent.clone(), points[k].failed);
+        self.enter_step();
+        let moved = self.seek(index + 1);
+        let mut name = agent.clone();
+        if let Some(a) = self.world.agents.get(&agent) {
+            self.selected = a.order;
+            name = clean(&a.agent_type, 24);
+        }
+        self.follow = false;
+        self.stream_tail();
+        let what = if failed {
+            format!("{name} failed")
+        } else {
+            format!("tool error in {name}")
+        };
+        self.set_notice(&format!("error {} of {total}: {what}", k + 1));
+        moved
+    }
+
+    fn set_notice(&mut self, text: &str) {
+        self.notice = Some((text.to_string(), self.clock + NOTICE_SECS));
+    }
+
+    /// The notice to show in the footer, if one is still current.
+    pub fn notice(&self) -> Option<&str> {
+        let (text, until) = self.notice.as_ref()?;
+        (self.clock < *until).then_some(text.as_str())
+    }
+
+    /// Per timeline column of a timeline `cols` columns wide: whether an
+    /// error falls in it.
+    pub fn error_cols(&mut self, cols: usize) -> Vec<bool> {
+        self.errors.scan(&self.history);
+        let mut marks = vec![false; cols];
+        if cols > 0 {
+            for p in &self.errors.points {
+                marks[self.timeline_col(self.history[p.index].ts, cols)] = true;
+            }
+        }
+        marks
     }
 
     /// The most recent event that wrote a stream line, and how many other
@@ -1332,6 +1503,7 @@ fn separate(order: &[String], pos: &mut HashMap<String, (f32, f32)>, space: &Spa
 mod tests {
     use super::*;
     use crate::demo::DemoSource;
+    use crate::state::LogKind;
 
     fn spawn(world: &mut World, id: &str, parent: &str, ts: i64) {
         let kind = Kind::Spawn {
@@ -2169,5 +2341,296 @@ mod tests {
         }
         assert!(app.at_end());
         assert!(app.world.total_tools > 0);
+    }
+
+    /// A session with two errors: `a` has a failed tool call (event 5) and
+    /// `b` fails (event 8). Around them, things that are not errors: a
+    /// failed task that is no agent, and a second failure notice for `b`.
+    fn failing() -> Vec<Event> {
+        let t0 = 1_700_000_000_000;
+        let spawn = |id: &str| Kind::Spawn {
+            id: id.into(),
+            parent: ROOT.into(),
+            agent_type: format!("type-{id}"),
+            label: "work".into(),
+        };
+        let text = |agent: &str| Kind::Text {
+            agent: agent.into(),
+            text: format!("{agent} says"),
+        };
+        let tool = |agent: &str, key: u64| Kind::Tool {
+            agent: agent.into(),
+            tool: "probe".into(),
+            detail: String::new(),
+            key,
+        };
+        let fail = |id: &str| Kind::Finish {
+            id: id.into(),
+            ok: false,
+            tokens: None,
+        };
+        let kinds = vec![
+            spawn("a"),
+            spawn("b"),
+            Kind::Prompt {
+                agent: "a".into(),
+                text: "prompt of a".into(),
+            },
+            text("a"),
+            tool("a", 1),
+            Kind::ToolError { agent: "a".into() }, // 5: error 1
+            tool("b", 2),
+            fail("task-7"), // not an agent
+            fail("b"),      // 8: error 2
+            fail("b"),      // repeated notice
+            Kind::Finish {
+                id: "a".into(),
+                ok: true,
+                tokens: None,
+            },
+            text(ROOT),
+        ];
+        kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| Event {
+                ts: t0 + i as i64 * 1_000,
+                kind,
+            })
+            .collect()
+    }
+
+    fn replay_of(events: Vec<Event>) -> App {
+        let mut app = App::new(Box::new(Fixed(events)), Mode::Replay, "s", "s");
+        app.tick(0.0);
+        app
+    }
+
+    fn selected_id(app: &App) -> &str {
+        &app.world.order[app.selected]
+    }
+
+    /// Indexes of the events for which a world, fed the history in order,
+    /// writes an error or failure line.
+    fn error_lines(history: &[Event]) -> Vec<usize> {
+        let mut world = World::new("s");
+        let mut found = Vec::new();
+        for (i, ev) in history.iter().enumerate() {
+            let before = world.log_seq;
+            world.apply(ev, false);
+            let new = (world.log_seq - before) as usize;
+            let mut wrote = world.log.iter().rev().take(new);
+            if wrote.any(|l| matches!(l.kind, LogKind::Error | LogKind::Fail)) {
+                found.push(i);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn error_points_are_the_error_lines_the_world_writes() {
+        let t0 = 1_700_000_000_000;
+        // More corner cases: an error and a failure for an agent never
+        // spawned, and an agent that fails, acts again and fails again.
+        let mut tricky = failing();
+        for (i, kind) in [
+            Kind::ToolError {
+                agent: "ghost".into(),
+            },
+            Kind::Finish {
+                id: "ghost".into(),
+                ok: false,
+                tokens: None,
+            },
+            Kind::Text {
+                agent: "b".into(),
+                text: "back".into(),
+            },
+            Kind::Finish {
+                id: "b".into(),
+                ok: false,
+                tokens: None,
+            },
+            Kind::Finish {
+                id: ROOT.into(),
+                ok: false,
+                tokens: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tricky.push(Event {
+                ts: t0 + 60_000 + i as i64,
+                kind,
+            });
+        }
+        let demo = loaded(5, 60).history;
+        for (name, history) in [("failing", failing()), ("tricky", tricky), ("demo", demo)] {
+            let mut scan = ErrorScan::new();
+            // In two parts, as when events arrive while the view is open.
+            scan.scan(&history[..history.len() / 2]);
+            scan.scan(&history);
+            let points: Vec<usize> = scan.points.iter().map(|p| p.index).collect();
+            assert_eq!(points, error_lines(&history), "{name}");
+            assert!(!points.is_empty(), "{name} has no errors to compare");
+        }
+        let mut scan = ErrorScan::new();
+        scan.scan(&failing());
+        let points: Vec<(usize, &str, bool)> = scan
+            .points
+            .iter()
+            .map(|p| (p.index, p.agent.as_str(), p.failed))
+            .collect();
+        assert_eq!(points, [(5, "a", false), (8, "b", true)]);
+    }
+
+    #[test]
+    fn error_jumps_walk_the_errors_and_select_the_agent() {
+        let mut app = replay_of(failing());
+        app.paused = false;
+        assert!(app.jump_error(1));
+        assert_eq!(app.cursor, 6, "just after the tool error");
+        assert!(app.paused && !app.follow);
+        assert_eq!(selected_id(&app), "a");
+        assert_eq!(app.world.agents["a"].errors, 1);
+        assert_eq!(app.world.agents["a"].prompt, "prompt of a");
+        assert_eq!(app.world.log.back().unwrap().agent, "a");
+        assert_eq!(app.notice(), Some("error 1 of 2: tool error in type-a"));
+
+        assert!(app.jump_error(1));
+        assert_eq!(app.cursor, 9, "just after the failure");
+        assert_eq!(selected_id(&app), "b");
+        assert!(app.world.agents["b"].status == Status::Failed);
+        assert_eq!(app.notice(), Some("error 2 of 2: type-b failed"));
+
+        // At the last error: nothing moves, and the footer says why.
+        let before = state(&app);
+        assert!(!app.jump_error(1));
+        assert_eq!(state(&app), before);
+        assert_eq!(selected_id(&app), "b");
+        assert_eq!(
+            app.notice(),
+            Some("no error after this point (2 in session)")
+        );
+
+        assert!(app.jump_error(-1));
+        assert_eq!(app.cursor, 6);
+        assert_eq!(selected_id(&app), "a");
+        // At the first error.
+        let before = state(&app);
+        assert!(!app.jump_error(-1));
+        assert_eq!(state(&app), before);
+        assert_eq!(
+            app.notice(),
+            Some("no error before this point (2 in session)")
+        );
+
+        // Between the two, and from either end of the session.
+        app.seek(7);
+        assert!(app.jump_error(-1));
+        assert_eq!(app.cursor, 6);
+        app.seek(7);
+        assert!(app.jump_error(1));
+        assert_eq!(app.cursor, 9);
+        app.seek(usize::MAX);
+        assert!(app.jump_error(-1));
+        assert_eq!(app.cursor, 9);
+        app.seek(0);
+        assert!(!app.jump_error(-1));
+        assert!(app.jump_error(1));
+        assert_eq!(app.cursor, 6);
+
+        // The world after a jump is the one playing to that point gives.
+        let mut played = replay_of(failing());
+        played.seek(6);
+        assert_eq!(state(&app), state(&played));
+    }
+
+    #[test]
+    fn error_jump_keeps_a_selection_the_user_can_read() {
+        let mut app = replay_of(failing());
+        app.scroll_stream(-1);
+        app.jump_error(1);
+        assert_eq!(app.panes.anchor, None, "the stream shows the error line");
+        // Playing on does not move the selection off the agent.
+        app.paused = false;
+        for _ in 0..600 {
+            app.tick(1.0 / 30.0);
+        }
+        assert!(app.at_end());
+        assert_eq!(selected_id(&app), "a");
+    }
+
+    #[test]
+    fn error_jump_with_no_errors_says_so() {
+        let clean: Vec<Event> = failing()
+            .into_iter()
+            .filter(|e| !matches!(e.kind, Kind::ToolError { .. } | Kind::Finish { .. }))
+            .collect();
+        let mut app = replay_of(clean);
+        app.paused = false;
+        app.seek(3);
+        let before = state(&app);
+        for dir in [1, -1] {
+            assert!(!app.jump_error(dir));
+            assert_eq!(app.notice(), Some("no errors in this session"));
+        }
+        assert_eq!(state(&app), before);
+        assert!(!app.paused && app.follow, "nothing else changed");
+        assert_eq!(app.error_cols(40), vec![false; 40]);
+
+        let mut empty = App::new(Box::new(NoEvents), Mode::Replay, "none", "none");
+        assert!(!empty.jump_error(1));
+        assert_eq!(empty.notice(), Some("no errors in this session"));
+        assert!(empty.error_cols(0).is_empty());
+    }
+
+    #[test]
+    fn error_jump_in_a_live_session_only_gives_a_hint() {
+        let mut live = App::new(Box::new(Fixed(failing())), Mode::Live, "s", "s");
+        live.tick(0.0);
+        let before = state(&live);
+        let selected = live.selected;
+        for dir in [1, -1] {
+            assert!(!live.jump_error(dir));
+            let notice = live.notice().expect("a hint");
+            assert!(notice.starts_with("live session"), "{notice}");
+        }
+        assert!(live.mode == Mode::Live && !live.paused && live.follow);
+        assert_eq!((state(&live), live.selected), (before, selected));
+        // The hint goes away by the app clock.
+        for _ in 0..(NOTICE_SECS * 30.0) as usize + 2 {
+            live.tick(1.0 / 30.0);
+        }
+        assert_eq!(live.notice(), None);
+        // What the hint says works: `r` replays, and the jump then lands.
+        live.restart();
+        assert!(live.jump_error(1));
+        assert_eq!(live.cursor, 6);
+
+        // The demo is live but can pause: forwards there is nothing ahead,
+        // and it stays live; backwards it pauses into a replay.
+        let mut demo = App::new(Box::new(Fixed(failing())), Mode::Live, "s", "s");
+        demo.pausable = true;
+        demo.tick(0.0);
+        assert!(!demo.jump_error(1));
+        assert!(demo.mode == Mode::Live);
+        assert!(demo.jump_error(-1));
+        assert!(demo.mode == Mode::Replay && demo.paused);
+        assert_eq!(demo.cursor, 9);
+        assert_eq!(selected_id(&demo), "b");
+    }
+
+    #[test]
+    fn error_columns_mark_where_the_errors_are() {
+        let mut app = replay_of(failing());
+        // 12 events one second apart on 12 columns: one event per column.
+        let marks = app.error_cols(12);
+        let at: Vec<usize> = (0..12).filter(|&i| marks[i]).collect();
+        assert_eq!(at, [5, 8]);
+        // Narrower than the errors are apart, they share a column.
+        assert_eq!(app.error_cols(1), [true]);
+        assert_eq!(app.error_cols(0), Vec::<bool>::new());
     }
 }

@@ -539,6 +539,12 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
         KeyCode::Char('}') => {
             app.jump(1);
         }
+        KeyCode::Char('x') => {
+            app.jump_error(1);
+        }
+        KeyCode::Char('X') => {
+            app.jump_error(-1);
+        }
         KeyCode::Char('e') => app.captions = !app.captions,
         KeyCode::Char('+' | '=') => {
             app.speed_idx = (app.speed_idx + 1).min(SPEEDS.len() - 1);
@@ -1074,6 +1080,38 @@ mod tests {
         typed(&mut app, "{}");
         assert_eq!(app.panes.query, "{}");
         assert_eq!(app.applied().len(), at);
+    }
+
+    #[test]
+    fn error_keys_jump_between_errors() {
+        let mut app = App::new(
+            Box::new(demo::DemoSource::new(3)),
+            Mode::Replay,
+            "demo",
+            "demo",
+        );
+        for _ in 0..1200 {
+            app.tick(1.0 / 30.0);
+        }
+        // Back from wherever playback got to, then forwards again.
+        let at = app.applied().len();
+        press(&mut app, KeyCode::Char('X'));
+        let first = app.applied().len();
+        assert!(first < at && app.paused && !app.follow);
+        assert!(matches!(
+            app.applied().last().map(|e| &e.kind),
+            Some(event::Kind::ToolError { .. } | event::Kind::Finish { ok: false, .. })
+        ));
+        assert!(app.notice().is_some_and(|n| n.starts_with("error ")));
+        press(&mut app, KeyCode::Char('X'));
+        assert!(app.applied().len() < first, "an earlier error");
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.applied().len(), first);
+        // While typing a search they are just characters.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "xX");
+        assert_eq!(app.panes.query, "xX");
+        assert_eq!(app.applied().len(), first);
     }
 
     #[test]
