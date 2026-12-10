@@ -53,6 +53,7 @@ neonhive --demo
 - **Cost estimates.** Estimated cost per agent, per agent type and for the whole session, and how much of it the subagents spent. See [Cost estimates](#cost-estimates).
 - **Stuck and loop detection.** Agents that repeat the exact same tool call in quick succession (polling with pauses between calls does not count), fail several calls in a row or go silent mid-task are flagged in orange on the graph, in the roster and in the inspector, which says why. Works in replay too.
 - **Session reports.** `neonhive report` prints a Markdown or JSON summary of a session: tokens by kind, estimated cost, an agent table, most used tools, failures and health flags. Paste it into a pull request or feed it to a script.
+- **Session comparison.** `neonhive compare A B` puts two sessions side by side with the difference in agents, tokens, estimated cost, duration, tool calls and error rate: the same task with two prompts or two models. See [Comparing two sessions](#comparing-two-sessions).
 - **Watchdog.** `neonhive watch` follows a session with no UI and prints one line per alert: an agent failed, an agent is looping, erroring or stalled, or the session passed a token or cost budget. Exit codes make it usable in scripts and CI. See [Watching a session](#watching-a-session).
 
 ### Safe to run
@@ -271,6 +272,79 @@ priced; `cost.unpriced_agents` counts agents on a model with no known price.
 are not `ok`. Labels are cut at 80 characters in JSON and 60 in Markdown, to keep
 the table readable.
 
+### Comparing two sessions
+
+`neonhive compare A B` puts two sessions side by side on stdout, with the
+difference: the same task run with two prompts, two models or two agent tools. Both
+arguments are session files. Each one is read by the adapter that recognises it, so
+a Claude Code session can be compared with a Codex one.
+
+```sh
+neonhive compare prompt-v1.jsonl prompt-v2.jsonl          # Markdown
+neonhive compare prompt-v1.jsonl prompt-v2.jsonl --json   # JSON for scripts
+```
+
+```markdown
+# Session comparison
+
+- **A:** prompt-v1 (started 2026-11-01 10:00, models: claude-opus-5-5)
+- **B:** prompt-v2 (started 2026-11-01 10:00, models: claude-sonnet-5-5)
+
+| Metric | A | B | Difference | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Agents | 1 | 1 | 0 | 0.0% |
+| Tokens | 282000 | 261000 | -21000 | -7.4% |
+| Input tokens | 180000 | 150000 | -30000 | -16.7% |
+| Output tokens | 42000 | 51000 | +9000 | +21.4% |
+| Cache write tokens | 60000 | 60000 | 0 | 0.0% |
+| Cache read tokens | 900000 | 700000 | -200000 | -22.2% |
+| Estimated cost | ~$2.04 | ~$1.03 | ~-$1.01 | -49.5% |
+| Duration | 12:34 | 10:12 | -02:22 | -18.8% |
+| Tool calls | 24 | 18 | -6 | -25.0% |
+| Tool errors | 3 | 0 | -3 | -100.0% |
+| Error rate | 12.5% | 0.0% | -12.5 pp | -100.0% |
+```
+
+Every number is the one `neonhive report` prints for that session, so the
+definitions under [Session reports](#session-reports) apply: tokens are input +
+output + cache writes, with cache reads listed apart, and duration runs from the
+first prompt to the last event.
+
+- **Difference** is B minus A. **Change** is the difference relative to A, in
+  percent.
+- **A base of zero.** When A and B are equal the change is `0.0%`, also when both
+  are 0. When A is 0 and B is not, a percentage is undefined: the change is `n/a`
+  (`null` in JSON) and the difference is still a number.
+- **Unknown values.** A value the session does not have (no timestamps, so no
+  duration; no tool calls, so no error rate) is `-` (`null`), and so are its
+  difference and change.
+- **Error rate** is tool errors divided by tool calls. Its difference is in
+  percentage points (`pp`); JSON gives the rate as a fraction between 0 and 1. A
+  failed call that the adapter shows as a spawn or a message is an error with no
+  counted tool call, so the rate can pass 100% in such a session.
+- **Cost** is an estimate from the price table ([Cost estimates](#cost-estimates)),
+  and `--prices FILE` changes it for both sessions. A session with an agent on a
+  model with no known price shows `-`, or a lower bound marked `+` when other
+  agents could be priced, and cost then has no difference: the difference of a
+  total and a partial total says nothing. Compare tokens for such a pair. Markdown
+  rounds costs to cents; JSON rounds to 6 decimals.
+
+The JSON has `a` and `b` (`title`, `start_ms`, `models`, and `cost` with `usd`,
+`lower_bound` and `unpriced_agents`, as in the report) and `metrics`, an object
+with one entry per row: `agents`, `tokens`, `input_tokens`, `output_tokens`,
+`cache_write_tokens`, `cache_read_tokens`, `cost_usd`, `duration_ms`, `tool_calls`,
+`errors` and `error_rate`. Each entry is `{"a", "b", "delta", "percent"}`, with
+`percent` rounded to 2 decimals. The layout is stable within a `schema` version.
+
+A file that does not exist, or one with no session events (empty, not a
+transcript, a corrupt `.zst`), is an error: `compare` prints a message on stderr
+that names the file, prints nothing on stdout and exits with status 1. Leaving out
+one of the two files is a usage error, status 2.
+
+Like a report, a comparison never includes prompts, messages or tool arguments. It
+does hold the two session titles and the model names, so read it before you share
+it in public.
+
 ### Keys
 
 | Key | Action |
@@ -416,7 +490,6 @@ Planned work is tracked as issues on the [roadmap board](https://github.com/user
 - Adapters for more agent tools (Codex CLI is done; Gemini CLI and OpenCode are open)
 - Timeline view: which agents ran in parallel and where the time went
 - Timeline scrubbing and jump-to-error in replays
-- Compare two sessions
 - Audit trail: commands run and files touched, per agent
 - Zoom and pan for very wide swarms
 - Themes
