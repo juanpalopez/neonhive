@@ -1,14 +1,16 @@
 //! Session report: a static summary of a [`World`] as Markdown or JSON.
 //!
 //! Both renderers are pure. They read only what the world keeps: labels, tool
-//! names, counts, timestamps, costs, health flags and the audit trail.
-//! Prompts, messages, agent output and tool results are never included, so a
-//! report is safer to share than a transcript. It is not safe to share
-//! unread: the audit trail lists the commands the agents ran, the paths they
-//! read and wrote and the URLs they fetched, each cut to
-//! [`Audit::TARGET_MAX`] chars, and a command line can hold a secret or
-//! private text. Labels can name files or tasks too. [`markdown_with`] and
-//! [`json_with`] leave the trail out on request (`neonhive report --no-audit`).
+//! names, counts, timestamps, costs and health flags. Prompts, messages,
+//! agent output and tool results are never included, so a report is safer to
+//! share than a transcript. It can still name files or tasks through labels,
+//! so it should be read before sharing.
+//!
+//! The audit trail (the commands the agents ran, the paths they read and
+//! wrote, the URLs they fetched and their web searches) is left out unless
+//! asked for: [`markdown_with`] and [`json_with`] with `audit` set, which is
+//! `neonhive report --audit`. A command line can hold a secret or private
+//! text, so a report with the trail must be a deliberate choice.
 
 use crate::event::{Access, Audit, Event, Tokens, ROOT};
 use crate::health::Health;
@@ -242,60 +244,92 @@ fn calls_json(calls: impl Fn(Access) -> u64) -> Value {
     })
 }
 
+/// `s` as a Markdown inline code span: nothing in it is read as Markdown,
+/// so a target cannot start a heading or a list, mention a user, link an
+/// issue or decode an entity. The backtick fence is one longer than the
+/// longest run of backticks inside, with a space of padding when `s` starts
+/// or ends with a backtick. `s` is one line (audit targets are).
+fn code(s: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in s.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if s.starts_with('`') || s.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{s}{pad}{fence}")
+}
+
 /// The audit trail section: per agent, what it ran, read, wrote and fetched.
 fn audit_markdown(rows: &[(&Agent, usize)], o: &mut String) {
     o.push_str("\n## Audit trail\n\n");
-    if rows.iter().all(|(a, _)| a.audit.is_empty()) {
-        o.push_str("No commands, file access or network use recorded.\n");
+    if rows.iter().all(|(a, _)| !a.audit.has_calls()) {
+        o.push_str("No tool calls recorded.\n");
         return;
     }
     o.push_str(&format!(
         "Commands, paths and URLs as the agents issued them, each cut to {} characters. \
-         A command can contain a secret: read this section before sharing the report, \
-         or leave it out with `--no-audit`.\n",
+         A command can contain a secret: read this section before sharing the report.\n",
         Audit::TARGET_MAX
     ));
-    for (a, _) in rows.iter().filter(|(a, _)| !a.audit.is_empty()) {
+    for (a, _) in rows.iter().filter(|(a, _)| a.audit.has_calls()) {
         o.push_str(&format!(
             "\n### {} ({})\n\n",
             esc(&name(a)),
             esc(&a.agent_type)
         ));
         for access in Access::LISTED {
+            let calls = a.audit.calls(access);
             let kept = a.audit.of(access).count();
-            if kept == 0 {
+            if calls == 0 && kept == 0 {
                 continue;
             }
+            let none = if kept == 0 { ", none kept" } else { "" };
             o.push_str(&format!(
-                "- **{}** ({})\n",
+                "- **{}** ({}{none})\n",
                 access_title(access),
-                plural(a.audit.calls(access) as usize, "call", "calls")
+                plural(calls as usize, "call", "calls")
             ));
             for e in a.audit.of(access).take(MD_AUDIT) {
                 let times = match e.count {
                     1 => String::new(),
                     n => format!(" ({n} times)"),
                 };
-                o.push_str(&format!("  - {}{times}\n", esc(&e.target)));
+                o.push_str(&format!("  - {}{times}\n", code(&e.target)));
             }
             if kept > MD_AUDIT {
                 o.push_str(&format!("  - … and {} more\n", kept - MD_AUDIT));
             }
         }
+        let other = a.audit.calls(Access::Other);
+        if other > 0 {
+            o.push_str(&format!(
+                "- {} not classified (MCP and unknown tools)\n",
+                plural(other as usize, "tool call", "tool calls")
+            ));
+        }
         if a.audit.dropped > 0 {
             o.push_str(&format!(
-                "- {} not kept (only the most recent are)\n",
-                plural(a.audit.dropped as usize, "older entry", "older entries")
+                "- {} not kept (only the {} most recent of each kind are)\n",
+                plural(a.audit.dropped as usize, "older entry", "older entries"),
+                crate::state::AUDIT_CAP
             ));
         }
     }
 }
 
+/// The report without the audit trail. See [`markdown_with`].
 pub fn markdown(w: &World) -> String {
-    markdown_with(w, true)
+    markdown_with(w, false)
 }
 
-/// [`markdown`], with the audit trail section only when `audit` is set.
+/// The report as Markdown. With `audit` set (`--audit`), it ends with the
+/// audit trail section; without it, nothing of the trail is in it.
 pub fn markdown_with(w: &World, audit: bool) -> String {
     let rows = tree(w);
     let t = total(w);
@@ -447,11 +481,13 @@ fn tokens_json(t: &Tokens, shown: u64) -> Value {
     })
 }
 
+/// The report as JSON, without the audit trail. See [`json_with`].
 pub fn json(w: &World) -> String {
-    json_with(w, true)
+    json_with(w, false)
 }
 
-/// [`json`], with the `audit` fields only when `audit` is set.
+/// The report as JSON. With `audit` set (`--audit`), the additive `audit`
+/// keys too; without it, no audit key at all.
 pub fn json_with(w: &World, audit: bool) -> String {
     let rows = tree(w);
     let agents: Vec<Value> = rows
@@ -607,23 +643,25 @@ mod tests {
 
     #[test]
     fn markdown_lists_the_audit_trail_per_agent() {
-        let md = markdown(&audited_world());
+        let md = markdown_with(&audited_world(), true);
         let section = md.split("## Audit trail").nth(1).expect("audit section");
         for part in [
             "### proj (main)",
-            "- **Commands run** (2 calls)\n  - cargo test \\| tail (2 times)\n",
-            "- **Files read** (1 call)\n  - src/a\\_b.rs\n",
-            "- **Files written** (1 call)\n  - src/out.rs\n",
-            "- **Network** (1 call)\n  - https://example.org/x\n",
-            "--no-audit",
+            "- **Commands run** (2 calls)\n  - `cargo test | tail` (2 times)\n",
+            "- **Files read** (1 call)\n  - `src/a_b.rs`\n",
+            "- **Files written** (1 call)\n  - `src/out.rs`\n",
+            "- **Network** (1 call)\n  - `https://example.org/x`\n",
+            "read this section before sharing the report",
+            // An agent whose calls were all unclassified still says so.
+            "### Map code (explorer)\n\n- 1 tool call not classified (MCP and unknown tools)\n",
         ] {
             assert!(section.contains(part), "missing {part:?} in:\n{section}");
         }
-        // An agent with nothing to list gets no heading; details never leak.
-        assert!(!section.contains("Map code"), "{section}");
         assert!(!md.contains("SECRET"), "{md}");
+        assert!(!md.contains("--no-audit"), "{md}");
         // Without the trail the rest of the report is unchanged.
-        let plain = markdown_with(&audited_world(), false);
+        let plain = markdown(&audited_world());
+        assert_eq!(plain, markdown_with(&audited_world(), false));
         assert!(!plain.contains("Audit trail") && !plain.contains("cargo test"));
         assert_eq!(plain, md.split("\n## Audit trail").next().unwrap());
     }
@@ -632,28 +670,75 @@ mod tests {
     fn markdown_audit_is_capped_per_kind_and_says_so() {
         let mut w = World::new("proj");
         let n = crate::state::AUDIT_CAP + 5;
-        let events: Vec<Event> = (0..n)
-            .map(|i| {
-                ev(
-                    i as i64 + 1,
-                    audited(ROOT, Access::Read, &format!("f{i}.rs")),
-                )
-            })
-            .collect();
+        // One command, then more distinct reads than a kind keeps.
+        let mut events = vec![ev(1, audited(ROOT, Access::Execute, "make"))];
+        events.extend((0..n).map(|i| {
+            ev(
+                i as i64 + 2,
+                audited(ROOT, Access::Read, &format!("f{i}.rs")),
+            )
+        }));
         load(&mut w, &events);
-        let md = markdown(&w);
-        assert_eq!(md.matches("\n  - f").count(), MD_AUDIT);
-        assert!(md.contains(&format!("  - f{}.rs\n", n - 1)), "newest first");
+        let md = markdown_with(&w, true);
+        assert_eq!(md.matches("\n  - `f").count(), MD_AUDIT);
+        assert!(
+            md.contains(&format!("  - `f{}.rs`\n", n - 1)),
+            "newest first"
+        );
         assert!(md.contains(&format!("({n} calls)")), "{md}");
-        assert!(md.contains("  - … and 190 more\n"), "{md}");
+        let more = crate::state::AUDIT_CAP - MD_AUDIT;
+        assert!(md.contains(&format!("  - … and {more} more\n")), "{md}");
         assert!(md.contains("- 5 older entries not kept"), "{md}");
-        assert!(markdown(&World::new("p")).contains("No commands, file access"));
+        // The reads never push the command out.
+        assert!(
+            md.contains("- **Commands run** (1 call)\n  - `make`\n"),
+            "{md}"
+        );
+        let empty = markdown_with(&World::new("p"), true);
+        assert!(empty.contains("No tool calls recorded."), "{empty}");
+    }
+
+    #[test]
+    fn markdown_targets_are_code_spans_that_markdown_cannot_open() {
+        for (target, want) in [
+            ("# heading", "`# heading`"),
+            ("- [ ] task", "`- [ ] task`"),
+            ("@types/node", "`@types/node`"),
+            ("#12", "`#12`"),
+            ("&amp;", "`&amp;`"),
+            ("<b>x</b>", "`<b>x</b>`"),
+            ("a `b` c", "``a `b` c``"),
+            ("x ``` y", "````x ``` y````"),
+            ("`edge", "`` `edge ``"),
+            ("edge`", "`` edge` ``"),
+        ] {
+            assert_eq!(code(target), want, "{target}");
+        }
+        // Whatever the target, its item is one line holding one code span.
+        let mut w = World::new("proj");
+        let cmd = "# heading\ngit status @me #12 &amp; `x`";
+        load(&mut w, &[ev(1, audited(ROOT, Access::Execute, cmd))]);
+        let md = markdown_with(&w, true);
+        assert!(
+            md.contains("  - `` # heading git status @me #12 &amp; `x` ``\n"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn json_without_audit_has_no_audit_key() {
+        let w = audited_world();
+        let v: Value = serde_json::from_str(&json(&w)).unwrap();
+        assert!(v.get("audit").is_none() && v["agents"][0].get("audit").is_none());
+        assert!(!json(&w).contains("cargo test"));
+        assert_eq!(json(&w), json_with(&w, false));
+        assert_eq!(v["agents"][0]["tool_calls"], 5);
     }
 
     #[test]
     fn json_carries_the_audit_trail() {
         let w = audited_world();
-        let v: Value = serde_json::from_str(&json(&w)).unwrap();
+        let v: Value = serde_json::from_str(&json_with(&w, true)).unwrap();
         assert_eq!(v["schema"], 1, "additive: the layout version stays");
         assert_eq!(
             v["audit"]["calls"],
@@ -687,11 +772,7 @@ mod tests {
         let sub = &v["agents"][1]["audit"];
         assert_eq!(sub["calls"]["other"], 1);
         assert_eq!(sub["entries"], json!([]));
-        assert!(!json(&w).contains("SECRET"));
-        // Without the trail no audit key is written at all.
-        let plain: Value = serde_json::from_str(&json_with(&w, false)).unwrap();
-        assert!(plain["audit"].is_null() && plain["agents"][0]["audit"].is_null());
-        assert_eq!(plain["agents"][0]["tool_calls"], 5);
+        assert!(!json_with(&w, true).contains("SECRET"));
     }
 
     fn world() -> World {
@@ -1089,7 +1170,6 @@ mod tests {
             [
                 "agent_count",
                 "agents",
-                "audit",
                 "cost",
                 "duration_ms",
                 "errors",
@@ -1106,7 +1186,6 @@ mod tests {
         assert_eq!(
             keys(&v["agents"][0]),
             [
-                "audit",
                 "cost_usd",
                 "depth",
                 "duration_ms",
@@ -1124,10 +1203,22 @@ mod tests {
             ]
         );
         assert_eq!(keys(&v["cost"]), ["lower_bound", "unpriced_agents", "usd"]);
-        assert_eq!(keys(&v["audit"]), ["calls"]);
+        // `--audit` adds keys and changes none.
+        let a: Value = serde_json::from_str(&json_with(&world(), true)).unwrap();
+        let mut want = keys(&v);
+        want.push("audit".into());
+        want.sort();
+        assert_eq!(keys(&a), want);
+        assert_eq!(keys(&a["audit"]), ["calls"]);
         assert_eq!(
-            keys(&v["agents"][0]["audit"]),
+            keys(&a["agents"][0]["audit"]),
             ["calls", "dropped", "entries"]
         );
+        let mut a = a;
+        a.as_object_mut().unwrap().remove("audit");
+        for agent in a["agents"].as_array_mut().unwrap() {
+            agent.as_object_mut().unwrap().remove("audit");
+        }
+        assert_eq!(a, v);
     }
 }

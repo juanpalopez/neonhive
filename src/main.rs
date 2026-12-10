@@ -98,10 +98,11 @@ enum Command {
         /// Print JSON instead of Markdown.
         #[arg(long)]
         json: bool,
-        /// Leave out the audit trail (commands run, paths read and written,
-        /// URLs fetched), for a report that is shared.
+        /// Add the audit trail: commands run, paths read and written, URLs
+        /// fetched and web searches, per agent. Off by default: a command
+        /// can hold a secret, so read the section before sharing the report.
         #[arg(long)]
-        no_audit: bool,
+        audit: bool,
     },
     /// Follow a session without a UI and print one line per alert: a failed
     /// agent, a looping, erroring or stalled one, a passed budget.
@@ -164,10 +165,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(Command::Report {
         session,
         json,
-        no_audit,
+        audit,
     }) = &args.command
     {
-        return report(session.as_deref(), *json, !*no_audit);
+        return report(session.as_deref(), *json, *audit);
     }
     let colorterm = std::env::var("COLORTERM").unwrap_or_default();
     fx::set_truecolor(
@@ -291,10 +292,10 @@ fn report(session: Option<&Path>, json: bool, audit: bool) -> anyhow::Result<()>
     let mut world = state::World::new(&title);
     report::load(&mut world, &events);
     let mut text = match (json, audit) {
-        (true, true) => report::json(&world),
-        (true, false) => report::json_with(&world, false),
-        (false, true) => report::markdown(&world),
-        (false, false) => report::markdown_with(&world, false),
+        (true, false) => report::json(&world),
+        (true, true) => report::json_with(&world, true),
+        (false, false) => report::markdown(&world),
+        (false, true) => report::markdown_with(&world, true),
     };
     if !text.ends_with('\n') {
         text.push('\n');

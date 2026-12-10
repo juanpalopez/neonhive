@@ -958,15 +958,18 @@ fn audit_lines(a: &Agent, width: usize, full: bool) -> Vec<Line<'static>> {
             1 => String::new(),
             n => format!(" ×{}", fmt_tokens(n)),
         };
-        // Targets are stored one cell per char (`Audit::new` cleans them).
+        // Targets are stored as written (`Audit::new` only puts them on one
+        // line and drops control characters); drawn, every char that is not
+        // one cell wide becomes `·`, so a char is a cell from here on.
+        let shown = clean(&e.target, usize::MAX);
         let room = width.saturating_sub(2 + times.chars().count());
         let is_path = matches!(e.access, Access::Read | Access::Write);
-        let target = if full || e.target.chars().count() <= room {
-            e.target.clone()
+        let target = if full || shown.chars().count() <= room {
+            shown
         } else if is_path {
-            format!("…{}", tail_fit(&e.target, room.saturating_sub(1)))
+            format!("…{}", tail_fit(&shown, room.saturating_sub(1)))
         } else {
-            clean(&e.target, room)
+            clean(&shown, room)
         };
         lines.push(Line::from(vec![
             Span::styled(format!("{mark} "), fg(color)),
@@ -1428,10 +1431,10 @@ mod tests {
         // Full size, scrolled to the end: the oldest entry kept, and a note
         // that older ones are gone.
         let text = frame(&mut app, 100, 30);
-        for part in ["R f7.rs", "7 older entries not kept"] {
+        for part in ["R f4.rs", "4 older entries not kept"] {
             assert!(text.contains(part), "missing {part}: {text}");
         }
-        assert!(!text.contains("f6.rs"), "{text}");
+        assert!(!text.contains("f3.rs"), "{text}");
         app.panes.inspect_scroll = 0;
         for _ in 0..400 {
             if frame(&mut app, 100, 30).contains("── AUDIT ──") {
@@ -1448,12 +1451,15 @@ mod tests {
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
         assert_eq!(rows.len(), 2 + AUDIT_ROWS, "{rows:?}");
-        assert_eq!(rows[0], "read 204  write 1  run 1  net 1");
+        assert_eq!(rows[0], "read 54  write 1  run 1  net 1");
         assert_eq!(rows[1], "@ https://example.org/a");
+        // Stored as written, drawn one cell per char.
         assert_eq!(rows[2], "W src/·.rs");
+        let stored = app.world.agents[ROOT].audit.of(Access::Write).next();
+        assert_eq!(stored.map(|e| e.target.as_str()), Some("src/本.rs"));
         assert!(rows[3].starts_with("R …") && rows[3].ends_with("dir/tail.rs"));
         assert!(rows.iter().all(|r| r.chars().count() <= 36), "{rows:?}");
-        assert_eq!(rows[7], "+194 more · focus here, z for all");
+        assert_eq!(rows[7], "+47 more · focus here, z for all");
         // And at every size, in every pane state.
         for k in 0..12 {
             pane_state(&mut app, k);
@@ -1461,6 +1467,56 @@ mod tests {
                 frame(&mut app, w, h);
             }
         }
+    }
+
+    #[test]
+    fn audit_targets_are_stored_whole_and_drawn_one_cell_per_char() {
+        use crate::event::Audit;
+        let mut app = App::new(Box::new(NoEvents), Mode::Replay, "audit", "audit");
+        let targets = [
+            (Access::Write, "src/日本.rs"),
+            (Access::Write, "src/中文.rs"),
+            (
+                Access::Execute,
+                "echo \x1b[2J\x1b]0;t\x07\u{9b}31m\u{202E}x",
+            ),
+        ];
+        for (i, (access, target)) in targets.into_iter().enumerate() {
+            let kind = Kind::Tool {
+                agent: ROOT.into(),
+                tool: "t".into(),
+                detail: String::new(),
+                key: i as u64,
+                audit: Audit::new(access, [target]),
+            };
+            apply(&mut app, 1_000 + i as i64, kind);
+        }
+        let trail = &app.world.agents[ROOT].audit;
+        // Two files, two entries, each with its real name.
+        let writes: Vec<&str> = trail.of(Access::Write).map(|e| e.target.as_str()).collect();
+        assert_eq!(writes, ["src/中文.rs", "src/日本.rs"]);
+        // Drawn: wide chars as `·`, and no control character reaches the
+        // terminal, at normal and at full size.
+        for full in [false, true] {
+            let rows: Vec<String> = audit_lines(&app.world.agents[ROOT], 36, full)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect();
+            assert!(rows.contains(&"W src/··.rs".to_string()), "{rows:?}");
+            for r in &rows {
+                assert!(
+                    !r.chars().any(|c| c.is_control() || c == '\u{202E}'),
+                    "{r:?}"
+                );
+            }
+        }
+        app.panes.focus = Panel::Inspector;
+        app.panes.maximised = true;
+        let text = frame(&mut app, 100, 30);
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Normalized event stream. Every source adapter (Claude Code, Codex CLI and
 //! the demo today) emits these; the rest of the app never sees a source format.
 
-use crate::util::clean;
+use crate::util::one_line;
 
 /// Id of the top-level agent of a session.
 pub const ROOT: &str = "main";
@@ -127,14 +127,17 @@ impl Access {
     }
 }
 
-/// The audit part of a tool call: its kind and what it acted on (paths, a
-/// command line, a URL). Built only through [`Audit::new`], which bounds it:
-/// a transcript can carry a megabyte-long command or a patch over thousands
-/// of files, and commands and URLs can carry private text.
+/// The audit part of a tool call: what it did, as one or more kinds each
+/// with what it acted on (paths, a command line, a URL, a search query).
+/// Most calls have one kind; a shell command that also applies a patch has
+/// two. Built only through [`Audit::new`] and [`Audit::search`], which bound
+/// it: a transcript can carry a megabyte-long command or a patch over
+/// thousands of files, and commands and URLs can carry private text. A call
+/// with no target left is `Other`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Audit {
-    access: Access,
-    targets: Vec<String>,
+    /// Empty for `Other`. Never holds `Other` or an empty target list.
+    parts: Vec<(Access, Vec<String>)>,
 }
 
 impl Audit {
@@ -142,13 +145,20 @@ impl Audit {
     pub const TARGET_MAX: usize = 160;
     /// Most targets kept for one call (a patch can name many files).
     pub const TARGETS_MAX: usize = 16;
+    /// What a web search's target starts with, before the query.
+    pub const SEARCH_PREFIX: &'static str = "search: ";
 
-    /// Targets are put on one line and cut to [`Audit::TARGET_MAX`] chars,
-    /// empty ones are dropped, and at most [`Audit::TARGETS_MAX`] are kept.
-    /// A network target that is a URL loses its credentials, query and
-    /// fragment (see [`strip_url`]), where tokens usually sit.
+    /// Targets are put on one line (control characters become spaces), cut
+    /// to [`Audit::TARGET_MAX`] chars, empty ones are dropped, and at most
+    /// [`Audit::TARGETS_MAX`] are kept. A network target is a fetched URL: it
+    /// goes through [`strip_url`] first. For a web search use
+    /// [`Audit::search`]. With no target left, or for `Other`, the audit is
+    /// `Other`.
     pub fn new<S: AsRef<str>>(access: Access, targets: impl IntoIterator<Item = S>) -> Self {
-        let targets = targets
+        if access == Access::Other {
+            return Self::default();
+        }
+        let targets: Vec<String> = targets
             .into_iter()
             .map(|t| {
                 let t = t.as_ref().trim();
@@ -156,36 +166,113 @@ impl Audit {
                     Access::Network => strip_url(t),
                     _ => t.to_string(),
                 };
-                clean(&t, Self::TARGET_MAX)
+                one_line(&t, Self::TARGET_MAX)
             })
             .filter(|t| !t.is_empty())
             .take(Self::TARGETS_MAX)
             .collect();
-        Self { access, targets }
+        if targets.is_empty() {
+            return Self::default();
+        }
+        Self {
+            parts: vec![(access, targets)],
+        }
     }
 
+    /// A web search: network use whose target is [`Audit::SEARCH_PREFIX`]
+    /// and the query, bounded like any target but not treated as a URL. An
+    /// empty query is `Other`.
+    pub fn search(query: &str) -> Self {
+        let query = one_line(query, Self::TARGET_MAX);
+        if query.is_empty() {
+            return Self::default();
+        }
+        let target = one_line(&format!("{}{query}", Self::SEARCH_PREFIX), Self::TARGET_MAX);
+        Self {
+            parts: vec![(Access::Network, vec![target])],
+        }
+    }
+
+    /// This audit and `other` together, for a call that did both.
+    pub fn and(mut self, other: Audit) -> Self {
+        self.parts.extend(other.parts);
+        self
+    }
+
+    /// The first kind, `Other` when there is none.
+    #[cfg(test)]
     pub fn access(&self) -> Access {
-        self.access
+        self.parts.first().map_or(Access::Other, |p| p.0)
     }
 
+    /// The targets of the first kind.
+    #[cfg(test)]
     pub fn targets(&self) -> &[String] {
-        &self.targets
+        self.parts.first().map_or(&[], |p| p.1.as_slice())
+    }
+
+    /// Every kind with its targets. Empty for `Other`.
+    pub fn parts(&self) -> impl Iterator<Item = (Access, &[String])> {
+        self.parts.iter().map(|(a, t)| (*a, t.as_slice()))
     }
 }
 
-/// A URL without `user:password@`, `?query` and `#fragment`. Text that is
-/// not a URL (no `://`), such as a web search, is returned as it is.
+/// A fetched URL as an audit trail shows it. The text is cut at the first
+/// `?` or `#` (query and fragment, where tokens usually sit), and everything
+/// up to the last `@` before that point is dropped as credentials, with or
+/// without a scheme and however malformed. A scheme other than `http` or
+/// `https` (`data:`, `file:`, `mailto:` and the like) is shown alone, since
+/// the rest of such a target can be a body or a local path. A `host:port`
+/// is not taken for a scheme.
 pub fn strip_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
+    let base = url.trim().split(['?', '#']).next().unwrap_or("");
+    let scheme = base.split_once(':').filter(|(s, rest)| {
+        let mut cs = s.chars();
+        cs.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !rest.starts_with(|c: char| c.is_ascii_digit())
+    });
+    let (prefix, rest) = match scheme {
+        Some((s, rest)) => {
+            if !s.eq_ignore_ascii_case("http") && !s.eq_ignore_ascii_case("https") {
+                return format!("{s}:");
+            }
+            (format!("{s}:"), rest)
+        }
+        None => (String::new(), base),
     };
-    let rest = rest.split(['?', '#']).next().unwrap_or("");
-    let (host, path) = match rest.find('/') {
-        Some(i) => rest.split_at(i),
-        None => (rest, ""),
-    };
-    let host = host.rsplit('@').next().unwrap_or(host);
-    format!("{scheme}://{host}{path}")
+    let body = rest.trim_start_matches(['/', '\\']);
+    let slashes = &rest[..rest.len() - body.len()];
+    let body = body.rsplit_once('@').map_or(body, |(_, host)| host);
+    format!("{prefix}{slashes}{body}")
+}
+
+/// Command text with the home directory written as `~` wherever it stands
+/// as a whole directory (`/home/u` and `/home/u/x`, not `/home/user2`).
+/// Only this spelling of the home directory is found: not `$HOME`, not a
+/// path through a symlink, not another machine's home in a session recorded
+/// there. `home` may be empty (unknown).
+pub fn tidy_command(cmd: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return cmd.to_string();
+    }
+    let path_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~');
+    let mut out = String::with_capacity(cmd.len());
+    let mut rest = cmd;
+    while let Some(i) = rest.find(home) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + home.len()..];
+        let starts = out.chars().next_back().is_none_or(|c| !path_char(c));
+        let ends = after
+            .chars()
+            .next()
+            .is_none_or(|c| c == '/' || !path_char(c));
+        out.push_str(if starts && ends { "~" } else { home });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A path as an audit trail shows it: relative to the session's working
@@ -312,20 +399,109 @@ mod tests {
             [
                 "https://user:pw@example.com/a/b?token=SECRET#frag",
                 "https://example.com?key=SECRET",
-                "search: what is a token bucket?",
             ],
         );
         assert_eq!(
             a.targets(),
-            [
-                "https://example.com/a/b",
-                "https://example.com",
-                "search: what is a token bucket?"
-            ]
+            ["https://example.com/a/b", "https://example.com"]
         );
         // Only network targets are URLs; a command keeps its text.
         let a = Audit::new(Access::Execute, ["curl https://example.com?q=1"]);
         assert_eq!(a.targets(), ["curl https://example.com?q=1"]);
+    }
+
+    #[test]
+    fn strip_url_cuts_query_and_credentials_with_or_without_a_scheme() {
+        for (url, want) in [
+            // No scheme, or a malformed one: query and fragment still go.
+            ("example.com/reset?token=SECRET1", "example.com/reset"),
+            ("https:/example.com/a?token=SECRET2", "https:/example.com/a"),
+            ("example.com#SECRET", "example.com"),
+            ("user:123@example.com/x", "example.com/x"),
+            // Read as a scheme that is not http: shown alone, nothing leaks.
+            ("user:SECRET@example.com/x", "user:"),
+            ("example.com:8080/x?SECRET", "example.com:8080/x"),
+            // Credentials are everything up to the last `@` before `?`/`#`.
+            (
+                "https://user:p/SECRET@example.com/x",
+                "https://example.com/x",
+            ),
+            ("https://host\\@evil/?q=SECRET", "https://evil/"),
+            ("https://a@b@example.com/x?y=@z", "https://example.com/x"),
+            ("HTTP://u:SECRET@Example.com", "HTTP://Example.com"),
+            // Other schemes show only the scheme.
+            ("data:text/plain,SECRETBODY", "data:"),
+            ("file:///home/SECRET/x", "file:"),
+            ("mailto:SECRET@example.com", "mailto:"),
+            ("javascript:alert('SECRET')", "javascript:"),
+            // Nothing left is nothing.
+            ("?SECRET", ""),
+            ("", ""),
+        ] {
+            assert_eq!(strip_url(url), want, "{url}");
+            assert!(!strip_url(url).contains("SECRET"), "{url}");
+        }
+    }
+
+    #[test]
+    fn searches_are_not_urls_and_fetches_never_look_like_searches() {
+        let q = "compare https://a.example/x and mail bob@b.example about c# ok";
+        let a = Audit::search(q);
+        assert_eq!(a.access(), Access::Network);
+        assert_eq!(a.targets(), [format!("search: {q}")]);
+        assert_eq!(Audit::search("  "), Audit::default());
+        // A fetch target that spells the prefix is a scheme, shown alone.
+        let a = Audit::new(Access::Network, ["search: secret query"]);
+        assert_eq!(a.targets(), ["search:"]);
+    }
+
+    #[test]
+    fn an_audit_with_no_target_is_other_and_parts_combine() {
+        assert_eq!(Audit::new(Access::Write, [""; 0]), Audit::default());
+        assert_eq!(Audit::new(Access::Read, ["", " "]), Audit::default());
+        assert_eq!(Audit::new(Access::Other, ["x"]).parts().count(), 0);
+        let a = Audit::new(Access::Execute, ["sh x"]).and(Audit::new(Access::Write, ["a.rs"]));
+        let parts: Vec<_> = a.parts().collect();
+        assert_eq!(
+            parts,
+            [
+                (Access::Execute, &["sh x".to_string()][..]),
+                (Access::Write, &["a.rs".to_string()][..])
+            ]
+        );
+    }
+
+    #[test]
+    fn targets_keep_wide_chars_and_lose_control_chars() {
+        let a = Audit::new(Access::Write, ["src/日本.rs", "src/中文.rs"]);
+        assert_eq!(a.targets(), ["src/日本.rs", "src/中文.rs"]);
+        let a = Audit::new(
+            Access::Execute,
+            ["echo \x1b]0;x\x07 \x1b[2J\u{9b}31m\u{202E}ok"],
+        );
+        let t = &a.targets()[0];
+        assert!(!t.chars().any(|c| c.is_control()), "{t:?}");
+        assert!(!t.contains('\u{202E}'), "{t:?}");
+    }
+
+    #[test]
+    fn tidy_command_replaces_only_whole_home_directories() {
+        let t = |c| tidy_command(c, "/home/u");
+        assert_eq!(
+            t("cd /home/u/proj && cat /home/u/.ssh/config"),
+            "cd ~/proj && cat ~/.ssh/config"
+        );
+        assert_eq!(t("ls /home/u"), "ls ~");
+        assert_eq!(
+            t("X=/home/u/bin:/home/u ls '/home/u/a b'"),
+            "X=~/bin:~ ls '~/a b'"
+        );
+        assert_eq!(
+            t("ls /home/user2 /x/home/u/y"),
+            "ls /home/user2 /x/home/u/y"
+        );
+        assert_eq!(tidy_command("ls /home/u", ""), "ls /home/u");
+        assert_eq!(tidy_command("ls /", "/"), "ls /");
     }
 
     #[test]

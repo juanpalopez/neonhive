@@ -24,7 +24,8 @@ const LABELS: [&str; 10] = [
     "Benchmark hot path",
     "Write migration plan",
 ];
-/// Tool, display detail, and what the call did: its audit kind and target.
+/// Tool, display detail, and what the call did: its audit kind and target
+/// (for `Network`, a search query).
 /// This adapter classifies its own calls, as every adapter does.
 type Call = (&'static str, &'static str, Access, &'static str);
 const TOOLS: [Call; 8] = [
@@ -47,7 +48,7 @@ const TOOLS: [Call; 8] = [
         "WebSearch",
         "token bucket vs leaky bucket",
         Access::Network,
-        "search: token bucket vs leaky bucket",
+        "token bucket vs leaky bucket",
     ),
     ("Read", "Cargo.toml", Access::Read, "Cargo.toml"),
     ("Write", "plan.md", Access::Write, "docs/plan.md"),
@@ -222,7 +223,11 @@ impl DemoSource {
                     tool: tool.into(),
                     detail: detail.into(),
                     key,
-                    audit: Audit::new(access, [target]),
+                    // The script's only network use is a web search.
+                    audit: match access {
+                        Access::Network => Audit::search(target),
+                        _ => Audit::new(access, [target]),
+                    },
                 }
             }
         }

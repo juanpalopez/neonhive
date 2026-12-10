@@ -34,6 +34,52 @@ pub fn clean(s: &str, max: usize) -> String {
     out
 }
 
+/// Like [`clean`] but keeps every printable character as it is, wide ones
+/// included: whitespace and control characters become one space, Unicode
+/// bidirectional controls are dropped, and the text is cut to `max` chars
+/// with an ellipsis. For text that is stored and compared; whatever draws it
+/// in a terminal still passes it through [`clean`] for the cell width.
+pub fn one_line(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    if max == 0 {
+        return out;
+    }
+    let mut n = 0;
+    let mut last_space = true;
+    for ch in s.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
+        let c = if ch.is_whitespace() || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if c == ' ' && last_space {
+            continue;
+        }
+        last_space = c == ' ';
+        if n >= max {
+            out.pop();
+            out.push('…');
+            break;
+        }
+        out.push(c);
+        n += 1;
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// Characters that reorder the text around them when displayed (the
+/// "Trojan Source" set), so what is shown is not what is stored.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// One char, case-folded. Only the first char of a multi-char lowercase form is
 /// kept, so folding never changes a string's length in chars and match
 /// positions in the folded text are positions in the original.
@@ -191,6 +237,15 @@ mod tests {
         assert_eq!(clean("abcde", 5), "abcde");
         assert_eq!(clean("日本", 10), "··");
         assert_eq!(clean("anything", 0), "");
+    }
+
+    #[test]
+    fn one_line_keeps_wide_chars_and_drops_controls() {
+        assert_eq!(one_line("src/日本.rs", 20), "src/日本.rs");
+        assert_eq!(one_line("a\x1b[2J\u{9b}b\n\tc\u{7f}", 20), "a [2J b c");
+        assert_eq!(one_line("x\u{202E}y\u{2066}z", 20), "xyz");
+        assert_eq!(one_line("abcdefgh", 5), "abcd…");
+        assert_eq!(one_line("anything", 0), "");
     }
 
     #[test]
