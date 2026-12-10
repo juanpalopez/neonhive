@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/demo.svg" alt="neonhive showing a swarm of AI subagents as an animated graph in the terminal" width="100%">
+  <img src="docs/demo.gif" alt="Recording of neonhive --demo: a main agent spawns subagents that run tools and send messages while tokens and cost climb; a subagent is selected, the graph is shown full size, and a search of the event stream finds a loop flag" width="100%">
 </p>
 
 When a coding agent fans out into ten subagents, the terminal shows you one spinner.
@@ -36,6 +36,8 @@ cargo install neonhive
 neonhive --demo
 ```
 
+No Rust toolchain? Prebuilt binaries and Homebrew are on the way; see [Install](#install).
+
 ## Features
 
 ### See the agents
@@ -46,13 +48,14 @@ neonhive --demo
 - **Event stream.** A running log of spawns, tool calls, messages and results, coloured by agent. Scroll back through the last 10,000 lines; the stream pauses while you read and counts what arrived meanwhile. Press `/` to search it, `n` and `N` to move between matches, and `&` to show matching lines only.
 - **Panels your size.** `tab` moves focus between the graph, inspector, roster and stream. Resize the stream and the side column, or press `z` to show the focused panel full size; the full-size inspector shows the whole prompt and last output.
 - **Replay.** Open any past session and watch it again at 1x to 128x. Dead time is skipped, so a three-hour session takes minutes.
-- **Scales to big sessions.** Hundreds of subagents stay readable: active agents hold the screen, finished ones dissolve into an archive counter.
+- **Scales to big sessions.** Hundreds of subagents stay readable: active agents hold the screen, finished ones dissolve into an archive counter. Press `o` to zoom the graph out to one-line nodes for every agent, and pan with `w` `a` `s` `d` when they do not all fit.
 
 ### Understand what they did
 
 - **Cost estimates.** Estimated cost per agent, per agent type and for the whole session, and how much of it the subagents spent. See [Cost estimates](#cost-estimates).
 - **Stuck and loop detection.** Agents that repeat the exact same tool call in quick succession (polling with pauses between calls does not count), fail several calls in a row or go silent mid-task are flagged in orange on the graph, in the roster and in the inspector, which says why. Works in replay too.
-- **Session reports.** `neonhive report` prints a Markdown or JSON summary of a session: tokens by kind, an agent table, most used tools and failures. Paste it into a pull request or feed it to a script.
+- **Session reports.** `neonhive report` prints a Markdown or JSON summary of a session: tokens by kind, estimated cost, an agent table, most used tools, failures and health flags. Paste it into a pull request or feed it to a script.
+- **Session comparison.** `neonhive compare A B` puts two sessions side by side with the difference in agents, tokens, estimated cost, duration, tool calls and error rate: the same task with two prompts or two models. See [Comparing two sessions](#comparing-two-sessions).
 - **Watchdog.** `neonhive watch` follows a session with no UI and prints one line per alert: an agent failed, an agent is looping, erroring or stalled, or the session passed a token or cost budget. Exit codes make it usable in scripts and CI. See [Watching a session](#watching-a-session).
 
 ### Safe to run
@@ -62,7 +65,56 @@ neonhive --demo
 
 ## Install
 
-neonhive needs a [Rust toolchain](https://rustup.rs) (1.87 or newer).
+### Homebrew (macOS and Linux)
+
+Not available yet: this works once the `juanpalopez/homebrew-tap` repository is
+published, after the first release with prebuilt binaries.
+
+```sh
+brew install juanpalopez/tap/neonhive
+```
+
+### Prebuilt binaries
+
+Starting with the first [release](https://github.com/juanpalopez/neonhive/releases)
+after 0.1.0 (not yet cut; 0.1.0 has no binaries), every release carries a binary for
+each platform below, and a `SHA256SUMS` file. No Rust toolchain is needed. Until then,
+install [from source](#from-source).
+
+| Platform | Archive |
+| --- | --- |
+| macOS, Apple silicon | `neonhive-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `neonhive-x86_64-apple-darwin.tar.gz` |
+| Linux, x86_64 | `neonhive-x86_64-unknown-linux-musl.tar.gz` |
+| Linux, arm64 | `neonhive-aarch64-unknown-linux-musl.tar.gz` |
+| Windows, x86_64 | `neonhive-x86_64-pc-windows-msvc.zip` |
+
+The Linux binaries are statically linked, so they run on any distribution. To install
+the latest release, pick your archive and unpack the binary into a directory on your
+`PATH`:
+
+```sh
+archive=neonhive-x86_64-unknown-linux-musl
+curl -fsSL "https://github.com/juanpalopez/neonhive/releases/latest/download/$archive.tar.gz" | tar -xz
+sudo mkdir -p /usr/local/bin    # missing on a fresh Apple-silicon Mac, still on its PATH
+sudo install "$archive/neonhive" /usr/local/bin/
+```
+
+To check a download first, fetch `SHA256SUMS` from the same release and compare:
+
+```sh
+base=https://github.com/juanpalopez/neonhive/releases/latest/download
+curl -fsSLO "$base/$archive.tar.gz" -O "$base/SHA256SUMS"
+grep "$archive.tar.gz" SHA256SUMS | shasum -a 256 --check    # or sha256sum --check
+```
+
+The binaries are not signed. An archive downloaded with a browser on macOS is
+quarantined; `curl` and Homebrew do not set that flag. On Windows, unpack the zip and
+run `neonhive.exe` from a terminal.
+
+### From source
+
+Building needs a [Rust toolchain](https://rustup.rs) (1.87 or newer).
 
 ```sh
 # from crates.io
@@ -96,6 +148,50 @@ new activity. An older session opens as a **replay** from its start. Force eithe
 
 Start your agent tool (Claude Code or Codex) in one terminal, run `neonhive --latest`
 in another, and give the agent a task that uses subagents.
+
+### Presenting a session
+
+For talks, posts and onboarding, a replay (or the demo) can be walked through one
+event at a time. Press `space` to pause, then `.` to step to the next event and `,`
+to step back to the previous one; a step while playing pauses first. A step
+applies every event of the next moment (events with the same timestamp) and keeps
+going until one of them shows up in the event stream, so token-usage updates ride
+along with the next visible event. Stepping back rebuilds the session from its
+start up to that point, which takes a few milliseconds even on a session of more
+than ten thousand events. A live session cannot be stepped; the demo pauses into a
+replay, and `l` makes it live again.
+
+A replay and the demo show a **timeline** above the footer: the time since the
+session started, a bar for how busy each slice of the session was, a `┃` at the
+current position, and the session length. `}` jumps forwards and `{` backwards by
+one twentieth of the session, and the graph, inspector and event stream show the
+session as it was at that moment. A jump never stops in a stretch where nothing
+happened: it always reaches the next event, or goes back before the last one. A
+playing replay keeps playing from where it lands. Jumping forwards applies the
+events in between; jumping backwards rebuilds the session from its start like a
+step back does.
+
+To find out why a session went wrong, press `x` to jump to the next **error** and
+`X` to the previous one. An error is a failed tool call or a failed agent; each is
+its own stop. The view lands just after the error and pauses, the agent involved is
+selected so the inspector shows its prompt and last output (follow is switched off
+so it stays selected), and the event stream is at the point of the error (a health line may follow the error line, and a search filter may hide it). The footer says
+which error this is (`error 2 of 5: tool error in builder`), or why nothing moved:
+the session has no errors, there is none further in that direction, or the session
+is live (press `r` to replay it first). Columns of the timeline that hold an error
+are red and drawn as `▓`, and the position head on one is `╋`. Agents flagged as looping or stalled are not stops: a flag is an estimate,
+not an event of the session, and an error streak is made of failed tool calls that
+are stops already.
+
+Press `e`, or start with `--captions`, for a caption above the footer that explains
+the most recent event in plain words, for example "main spawned a subagent explorer
+to work on: Map auth module call graph", with a second line on what that means. A
+caption shows only what the event stream already shows.
+
+```sh
+neonhive --demo --captions
+neonhive session.jsonl --replay --captions
+```
 
 ### Watching a session
 
@@ -137,10 +233,18 @@ signal handler, so the shell reports the usual interrupted status. `--once` uses
 session's own clock (its last event), so it cannot report stalls that only show as
 real time passes. Alerts name agents by id and label, never prompts or tool input.
 
+A file with no events yet (empty, or not a transcript) is not an error for `watch`:
+a live watch waits for events, and `--once` finds nothing and exits `0`. `report`
+exits `1` on such a file, since there is nothing to report; see
+[Session reports](#session-reports). `2` is for a usage error or a file that does
+not exist.
+
 ### Session reports
 
 `neonhive report` summarizes a session on stdout and does not open the UI. Without
-an argument it reports the most recent session.
+an argument it reports the most recent session that has any events, so a session
+that was just started and holds nothing yet is skipped; it looks at the 20 most
+recent sessions and, if none has events, says so and asks for a file.
 
 ```sh
 neonhive report                          # Markdown, most recent session
@@ -149,15 +253,47 @@ neonhive report --json > report.json     # JSON for scripts
 neonhive report >> "$GITHUB_STEP_SUMMARY"
 ```
 
-The Markdown has a header (start, duration, agents, tool calls, errors), a token
-table split into input, output, cache write (5-minute and 1-hour) and cache read, an agent table in spawn
-order with nesting (`↳`), the ten most used tools, and a list of failed agents and
-agents with tool errors. It renders on GitHub.
+The Markdown has a header (start, duration, agents, tool calls, errors, tokens,
+estimated cost), a token table split into input, output, cache write (5-minute and
+1-hour) and cache read, an agent table in spawn order with nesting (`↳`) and a cost
+per agent, the ten most used tools, a list of failed agents and agents with tool
+errors, and the agents flagged as looping, erroring or stalled, with the reason. It
+renders on GitHub.
 
-A report holds agent labels, tool names and counts. It never includes prompts,
-messages or tool arguments. Labels are the task descriptions the agent was given,
-so they can still mention file names or internal projects: **review a report before
-you share it.**
+- **Start and duration** run from the first prompt to the last event. A session
+  with no timestamps shows `-` (`null` in JSON).
+- **Tool calls** counts the calls shown as tool calls in the event stream. A call
+  that the adapter turns into a subagent spawn or a message to another agent is
+  shown as that instead and is not counted; Claude Code's subagent and message
+  calls are such calls. Where an adapter sees such a call only as an ordinary call,
+  it is counted.
+- **Cost** is the estimate from [Cost estimates](#cost-estimates), and
+  `--prices FILE` changes it. An agent on a model with no known price shows `-`
+  (`null`), never 0, and the session total is then marked as a lower bound (`+`
+  and `lower_bound: true`). When no agent could be priced the total is `-`
+  (`usd: null`, `lower_bound: false`, since there is no number to bound) and
+  `unpriced_agents` says how many agents lack a price. Markdown rounds each cost to
+  cents, so the per-agent cells may not add up exactly to the total shown. JSON
+  rounds to 6 decimals.
+- **Health flags** are the same as the UI's and as `neonhive watch --once`: the
+  rules run once at the session's own clock (its last event), so a stall that only
+  shows as real time passes is not reported. A reason names a tool and a count, or
+  a silence; never tool input.
+
+A report is read in one go, so a last line with no trailing newline still counts.
+A file named on the command line that yields no events at all (empty, not a
+transcript, a corrupt `.zst`, or a session with no prompt or reply yet) is an
+error: `report` prints a message on stderr and exits with status 1.
+
+A report never includes prompts, messages or tool arguments. It does hold:
+
+- the **title**: the project directory name and, when the agent tool wrote one, its
+  generated session title, which is a short summary of the first prompt;
+- **agent labels**: the description each subagent was spawned with, which can name
+  files, tasks or internal projects;
+- tool names, counts, tokens and costs.
+
+So **review a report before you share it in public.**
 
 The JSON layout is stable within a `schema` version. Keys are sorted, durations and
 times are milliseconds, and `start_ms` is Unix time. An abridged example:
@@ -167,24 +303,28 @@ times are milliseconds, and `start_ms` is Unix time. An abridged example:
   "agent_count": 2,
   "agents": [
     {
-      "depth": 0, "duration_ms": 60000, "errors": 0, "id": "main",
-      "label": "myproject", "models": ["model-a"], "parent": null,
-      "start_ms": 1700000000000, "status": "running", "tool_calls": 3,
+      "cost_usd": 0.0012, "depth": 0, "duration_ms": 60000, "errors": 0,
+      "health": "looping", "id": "main", "label": "myproject", "models": ["model-a"],
+      "parent": null, "start_ms": 1700000000000, "status": "running", "tool_calls": 3,
       "tokens": { "cache_read": 1000, "cache_write": 20, "cache_write_1h": 8, "cache_write_5m": 12, "input": 100, "output": 50, "total": 170 },
       "type": "main"
     },
     {
-      "depth": 1, "duration_ms": 4000, "errors": 1, "id": "a1",
-      "label": "Map the code", "models": [], "parent": "main",
-      "start_ms": 1700000001000, "status": "failed", "tool_calls": 2,
+      "cost_usd": null, "depth": 1, "duration_ms": 4000, "errors": 1,
+      "health": "ok", "id": "a1", "label": "Map the code", "models": [],
+      "parent": "main", "start_ms": 1700000001000, "status": "failed", "tool_calls": 2,
       "tokens": { "cache_read": 0, "cache_write": 0, "cache_write_1h": 0, "cache_write_5m": 0, "input": 0, "output": 0, "total": 0 },
       "type": "explorer"
     }
   ],
+  "cost": { "lower_bound": true, "unpriced_agents": 1, "usd": 0.0012 },
   "duration_ms": 60000,
   "errors": 1,
   "failures": [
     { "errors": 1, "failed": true, "id": "a1", "label": "Map the code", "type": "explorer" }
+  ],
+  "flags": [
+    { "health": "looping", "id": "main", "label": "myproject", "reason": "loop: Bash x4", "type": "main" }
   ],
   "schema": 1,
   "start_ms": 1700000000000,
@@ -198,7 +338,85 @@ times are milliseconds, and `start_ms` is Unix time. An abridged example:
 `tokens.total` is the headline number shown in the UI: input, output and cache
 writes, without cache reads. `cache_write` is the total of both write kinds, as it
 always was; `cache_write_5m` and `cache_write_1h` split it. An agent's `status` is `running` if its session never
-recorded a result for it.
+recorded a result for it. `start_ms` and `duration_ms` are `null` when the session
+has no timestamps. `cost.usd` and `cost_usd` are USD, `null` when nothing could be
+priced; `cost.unpriced_agents` counts agents on a model with no known price.
+`health` is `ok`, `looping`, `erroring` or `stalled`; `flags` lists the agents that
+are not `ok`. Labels are cut at 80 characters in JSON and 60 in Markdown, to keep
+the table readable.
+
+### Comparing two sessions
+
+`neonhive compare A B` puts two sessions side by side on stdout, with the
+difference: the same task run with two prompts, two models or two agent tools. Both
+arguments are session files. Each one is read by the adapter that recognises it, so
+a Claude Code session can be compared with a Codex one.
+
+```sh
+neonhive compare prompt-v1.jsonl prompt-v2.jsonl          # Markdown
+neonhive compare prompt-v1.jsonl prompt-v2.jsonl --json   # JSON for scripts
+```
+
+```markdown
+# Session comparison
+
+- **A:** prompt-v1 (started 2026-11-01 10:00, models: claude-opus-5-5)
+- **B:** prompt-v2 (started 2026-11-01 10:00, models: claude-sonnet-5-5)
+
+| Metric | A | B | Difference | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Agents | 1 | 1 | 0 | 0.0% |
+| Tokens | 282000 | 261000 | -21000 | -7.4% |
+| Input tokens | 180000 | 150000 | -30000 | -16.7% |
+| Output tokens | 42000 | 51000 | +9000 | +21.4% |
+| Cache write tokens | 60000 | 60000 | 0 | 0.0% |
+| Cache read tokens | 900000 | 700000 | -200000 | -22.2% |
+| Estimated cost | ~$2.04 | ~$1.03 | ~-$1.01 | -49.5% |
+| Duration | 12:34 | 10:12 | -02:22 | -18.8% |
+| Tool calls | 24 | 18 | -6 | -25.0% |
+| Tool errors | 3 | 0 | -3 | -100.0% |
+| Error rate | 12.5% | 0.0% | -12.5 pp | -100.0% |
+```
+
+Every number is the one `neonhive report` prints for that session, so the
+definitions under [Session reports](#session-reports) apply: tokens are input +
+output + cache writes, with cache reads listed apart, and duration runs from the
+first prompt to the last event.
+
+- **Difference** is B minus A. **Change** is the difference relative to A, in
+  percent.
+- **A base of zero.** When A and B are equal the change is `0.0%`, also when both
+  are 0. When A is 0 and B is not, a percentage is undefined: the change is `n/a`
+  (`null` in JSON) and the difference is still a number.
+- **Unknown values.** A value the session does not have (no timestamps, so no
+  duration; no tool calls, so no error rate) is `-` (`null`), and so are its
+  difference and change.
+- **Error rate** is tool errors divided by tool calls. Its difference is in
+  percentage points (`pp`); JSON gives the rate as a fraction between 0 and 1. A
+  failed call that the adapter shows as a spawn or a message is an error with no
+  counted tool call, so the rate can pass 100% in such a session.
+- **Cost** is an estimate from the price table ([Cost estimates](#cost-estimates)),
+  and `--prices FILE` changes it for both sessions. A session with an agent on a
+  model with no known price shows `-`, or a lower bound marked `+` when other
+  agents could be priced, and cost then has no difference: the difference of a
+  total and a partial total says nothing. Compare tokens for such a pair. Markdown
+  rounds costs to cents; JSON rounds to 6 decimals.
+
+The JSON has `a` and `b` (`title`, `start_ms`, `models`, and `cost` with `usd`,
+`lower_bound` and `unpriced_agents`, as in the report) and `metrics`, an object
+with one entry per row: `agents`, `tokens`, `input_tokens`, `output_tokens`,
+`cache_write_tokens`, `cache_read_tokens`, `cost_usd`, `duration_ms`, `tool_calls`,
+`errors` and `error_rate`. Each entry is `{"a", "b", "delta", "percent"}`, with
+`percent` rounded to 2 decimals. The layout is stable within a `schema` version.
+
+A file that does not exist, or one with no session events (empty, not a
+transcript, a corrupt `.zst`), is an error: `compare` prints a message on stderr
+that names the file, prints nothing on stdout and exits with status 1. Leaving out
+one of the two files is a usage error, status 2.
+
+Like a report, a comparison never includes prompts, messages or tool arguments. It
+does hold the two session titles and the model names, so read it before you share
+it in public.
 
 ### Keys
 
@@ -211,12 +429,18 @@ recorded a result for it.
 | `z` | Show the focused panel full size, or restore it |
 | `[` `]` | Shorter or taller event stream (starts at about a third of the terminal height) |
 | `<` `>` | Narrower or wider side column (inspector and roster) |
+| `o` `i` | Zoom the graph out to one-line nodes for every agent, or back in |
+| `w` `a` `s` `d` | Zoomed out: pan the graph up, left, down, right when the layout is larger than the panel |
 | `/` | Search the event stream: type, `enter` to keep, `esc` to drop |
 | `n` `N` | Older or newer match |
 | `&` | Show matching lines only, or all lines |
 | `f` | Follow the most recently active agent |
 | `c` | Switch the roster between agents and cost by agent type |
-| `space` | Pause or resume a replay |
+| `space` | Pause or resume a replay; pauses the demo into a replay |
+| `.` `,` | Step to the next or previous event (pauses first); not in a live session |
+| `{` `}` | Jump backwards or forwards by one twentieth of the session; not in a live session |
+| `x` `X` | Jump to the next or previous error (failed tool call or failed agent), pause and select its agent; not in a live session |
+| `e` | Captions: explain the most recent event in plain words |
 | `+` `-` | Replay speed |
 | `r` | Replay the session from its start |
 | `l` | Jump to the end and follow live |
@@ -230,6 +454,18 @@ Scrolling the stream back pauses it: the title shows `PAUSED` and how many lines
 arrived since; `G` or scrolling down to the last line follows again. Panel sizes
 are kept within limits that leave every panel usable and adapt when the terminal is
 resized.
+
+Zoomed in, the graph shows as many agents as fit in the panel without covering each
+other, 16 subagents at most, and counts the rest as `+N archived`. Zoomed out
+(`o`, or start with `--zoom-out`) every agent gets a one-line node: type, the start
+of its label and a status glyph. When they need more room than the panel has, the
+panel shows a part of the layout, its title shows which ways it continues
+(`pan ←→↑↓`), and `w` `a` `s` `d` move the view a quarter of the panel at a time.
+The view follows the selected agent, so selecting an agent always brings its node on
+screen; panning by hand stops following, and holds until you select another agent.
+Zoomed out, the graph lays out at most 96 nodes; in a larger session the selected
+agent and flagged agents come first. The graph panel needs 8 rows inside its border,
+so in a terminal under about 21 rows press `z` to show it full size.
 
 ### Cost estimates
 
@@ -279,7 +515,22 @@ are made this way.
 neonhive --demo --snapshot 20                              # text to stdout
 neonhive --demo --snapshot 20 --svg shot.svg               # one frame
 neonhive --demo --snapshot 14 --svg loop.svg --frames 30   # animated loop
+neonhive --demo --svg range.svg --from 30 --to 90          # 60 s of replay, animated
+neonhive --demo --snapshot 20 --captions                   # with a caption
 ```
+
+`--from` is another name for `--snapshot`; both count seconds of replay as you would
+watch it, at the replay speed and with long gaps skipped. `--to` exports every frame
+up to that time as one looping SVG (CSS animation, no scripts), at `--fps` frames per
+second: 1, 2, 3, 5 (the default), 6, 10, 15 or 30, so the loop lasts exactly the
+range. Text that stays put across frames is written once, so a 60 second range of
+the demo at 140x40 is about 3.5 MB at 5 fps and 1.8 MB at 2 fps. One SVG holds at
+most 1,800 frames (6 minutes at 5 fps, about 21 MB); for a longer range, export
+less of it or lower `--fps`. Characters that XML does not allow are written as `�`.
+
+An export of a real session (anything but `--demo`) can contain private prompts,
+code and file paths from that session. neonhive prints a warning when it writes one;
+read the file before you share it.
 
 ## How it works
 
@@ -327,12 +578,10 @@ Planned work is tracked as issues on the [roadmap board](https://github.com/user
 
 - Adapters for more agent tools (Codex CLI is done; Gemini CLI and OpenCode are open)
 - Timeline view: which agents ran in parallel and where the time went
-- Timeline scrubbing and jump-to-error in replays
-- Compare two sessions
 - Audit trail: commands run and files touched, per agent
 - Zoom and pan for very wide swarms
 - Themes
-- Prebuilt binaries and Homebrew
+- Homebrew tap and the first release with prebuilt binaries (the release workflow builds them; see [Install](#install))
 
 ## FAQ
 
