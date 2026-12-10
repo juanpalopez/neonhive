@@ -42,6 +42,10 @@ pub struct App {
     pub world: World,
     source: Box<dyn Source>,
     history: Vec<Event>,
+    /// Earliest and latest timestamp in `history`. Polls are sorted within
+    /// themselves only, so an older event can arrive after a newer one and
+    /// the first and last elements are not the range.
+    range: Option<(i64, i64)>,
     cursor: usize,
     /// Per applied event: whether it wrote a line to the event stream. Filled
     /// as events are applied; applying is deterministic, so it stays valid
@@ -64,6 +68,9 @@ pub struct App {
     pub activity: VecDeque<u32>,
     act_acc: u32,
     act_t: f64,
+    /// The agent selected before a seek moved the selection, kept until the
+    /// user selects again, so a seek back and forwards returns to it.
+    seek_sel: Option<String>,
     /// Graph panel size in cells; set by the renderer.
     pub view: (u16, u16),
     /// Node box width in cells, chosen from how crowded the graph is.
@@ -86,13 +93,23 @@ pub struct App {
     density: (usize, Vec<u32>),
 }
 
+/// `range` widened to cover the events `evs`.
+fn ts_range(range: Option<(i64, i64)>, evs: &[Event]) -> Option<(i64, i64)> {
+    evs.iter().fold(range, |r, e| match r {
+        Some((lo, hi)) => Some((lo.min(e.ts), hi.max(e.ts))),
+        None => Some((e.ts, e.ts)),
+    })
+}
+
 impl App {
     pub fn new(mut source: Box<dyn Source>, mode: Mode, root_label: &str, title: &str) -> Self {
         let history = source.poll();
+        let range = ts_range(None, &history);
         let mut app = Self {
             world: World::new(root_label),
             source,
-            vt: history.first().map(|e| e.ts as f64).unwrap_or(0.0),
+            vt: range.map_or(0.0, |r| r.0 as f64),
+            range,
             history,
             cursor: 0,
             logged: Vec::new(),
@@ -107,6 +124,7 @@ impl App {
             packets: Vec::new(),
             selected: 0,
             follow: true,
+            seek_sel: None,
             activity: VecDeque::from(vec![0; 24]),
             act_acc: 0,
             act_t: 0.0,
@@ -151,13 +169,14 @@ impl App {
     pub fn restart(&mut self) {
         self.world = World::new(&self.root_label);
         self.cursor = 0;
-        self.vt = self.history.first().map(|e| e.ts as f64).unwrap_or(0.0);
+        self.vt = self.range.map_or(0.0, |r| r.0 as f64);
         self.mode = Mode::Replay;
         self.paused = false;
         self.nodes.clear();
         self.packets.clear();
         self.selected = 0;
         self.follow = true;
+        self.seek_sel = None;
         self.stream_tail();
     }
 
@@ -165,6 +184,7 @@ impl App {
         let n = self.world.order.len() as i32;
         self.selected = (self.selected as i32 + delta).clamp(0, (n - 1).max(0)) as usize;
         self.follow = false;
+        self.seek_sel = None;
     }
 
     /// Apply the event at the cursor and move past it. Returns whether it
@@ -319,7 +339,7 @@ impl App {
         self.packets.clear();
         self.vt = match self.cursor.checked_sub(1) {
             Some(last) => self.history[last].ts as f64,
-            None => self.history.first().map(|e| e.ts as f64).unwrap_or(0.0),
+            None => self.range.map_or(0.0, |r| r.0 as f64),
         };
         self.world.now_ts = self.vt as i64;
         self.world.sweep_health();
@@ -361,11 +381,26 @@ impl App {
             Mode::Live => return false,
             Mode::Replay => {}
         }
+        // A selection the user made follows its agent across the seek; the
+        // index alone would land on whoever sits there at the new position.
+        if self.follow {
+            self.seek_sel = None;
+        } else if self.seek_sel.is_none() {
+            self.seek_sel = self.world.order.get(self.selected).cloned();
+        }
         if target > self.cursor {
             self.advance(target);
             self.settle();
         } else {
             self.rebuild(target);
+        }
+        if let Some(i) = self
+            .seek_sel
+            .as_ref()
+            .and_then(|id| self.world.order.iter().position(|o| o == id))
+        {
+            self.selected = i;
+            self.seek_sel = None;
         }
         true
     }
@@ -402,12 +437,10 @@ impl App {
         self.seek(target)
     }
 
-    /// Times of the first and last event loaded, unix ms; `None` for a
+    /// Times of the earliest and latest event loaded, unix ms; `None` for a
     /// session with no events.
     pub fn span(&self) -> Option<(i64, i64)> {
-        let start = self.history.first()?.ts;
-        let end = self.history.last()?.ts;
-        Some((start, end.max(start)))
+        self.range
     }
 
     /// The moment the view shows, unix ms, within `span`: the replay clock,
@@ -476,6 +509,7 @@ impl App {
         if self.clock - self.last_poll >= POLL_SECS {
             self.last_poll = self.clock;
             let mut fresh = self.source.poll();
+            self.range = ts_range(self.range, &fresh);
             self.history.append(&mut fresh);
         }
 
@@ -1985,6 +2019,24 @@ mod tests {
         assert_eq!(app.panes.current, None);
     }
 
+    /// Per agent, in spawn order: status, health flag, tokens and cost.
+    fn picture(app: &App) -> Vec<String> {
+        let w = &app.world;
+        w.order
+            .iter()
+            .map(|id| {
+                let a = &w.agents[id];
+                let cost = a.cost().map(f64::to_bits);
+                format!(
+                    "{id} {:?} {:?} {:?} {cost:?}",
+                    a.status,
+                    w.health(a),
+                    a.tokens
+                )
+            })
+            .collect()
+    }
+
     /// A world built straight from the first `n` events, as `state` sees it.
     fn fresh(app: &App, n: usize) -> (usize, usize, u64, u64, u64) {
         let mut w = World::new("demo");
@@ -2022,6 +2074,8 @@ mod tests {
         assert!(app.seek(at));
         app.tick(0.0);
         assert_eq!(state(&app), state(&played));
+        assert_eq!(picture(&app), picture(&played));
+        assert!(picture(&app).len() > 2, "several agents compared");
         assert_eq!(since_start(&app), since_start(&played));
         assert_eq!(app.world.now_ts, app.history[at - 1].ts);
         assert_eq!(app.position_ts(), app.history[at - 1].ts);
@@ -2033,6 +2087,7 @@ mod tests {
         assert!(app.seek(at));
         app.tick(0.0);
         assert_eq!(state(&app), state(&played));
+        assert_eq!(picture(&app), picture(&played));
         assert_eq!(since_start(&app), since_start(&played));
         // Already there.
         assert!(!app.seek(at));
@@ -2062,8 +2117,89 @@ mod tests {
         app.paused = false;
         assert!(app.seek(n / 2));
         assert!(!app.paused);
-        app.tick(1.0 / 30.0);
-        assert!(app.cursor >= n / 2);
+        let from = app.cursor;
+        for _ in 0..30 {
+            app.tick(1.0 / 30.0);
+        }
+        assert!(app.cursor > from, "playback advanced from {from}");
+    }
+
+    /// Polls handed out one at a time, as a live source grows.
+    struct Polls(VecDeque<Vec<Event>>);
+
+    impl Source for Polls {
+        fn poll(&mut self) -> Vec<Event> {
+            self.0.pop_front().unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn span_covers_events_that_arrive_out_of_order() {
+        let t = 1_700_000_000_000;
+        let say = |ts: i64| Event {
+            ts,
+            kind: Kind::Text {
+                agent: ROOT.into(),
+                text: "x".into(),
+            },
+        };
+        let polls = VecDeque::from(vec![vec![say(t + 10_000), say(t + 20_000)], vec![say(t)]]);
+        let mut app = App::new(Box::new(Polls(polls)), Mode::Replay, "s", "s");
+        app.paused = true;
+        assert_eq!(app.span(), Some((t + 10_000, t + 20_000)));
+        app.tick(1.0);
+        assert_eq!(app.history.len(), 3);
+        let (start, end) = app.span().unwrap();
+        assert_eq!((start, end), (t, t + 20_000), "length 20 s, not 0");
+        assert_eq!((end - start) / JUMP_PARTS, 1_000, "jump step");
+        let columns = app.density(10).iter().filter(|&&c| c > 0).count();
+        assert!(columns > 1, "events share {columns} column");
+        assert_eq!(app.timeline_col(t, 10), 0);
+        assert_eq!(app.timeline_col(t + 20_000, 10), 9);
+        assert_eq!(app.position_ts(), t + 10_000, "the replay clock is kept");
+    }
+
+    #[test]
+    fn selection_follows_its_agent_across_a_seek() {
+        let mut app = loaded(5, 30);
+        let n = app.history.len();
+        assert!(app.seek(n));
+        let last = app.world.order.len() - 1;
+        assert!(last > 2, "several agents");
+        let id = app.world.order[last].clone();
+        let spawned = app
+            .history
+            .iter()
+            .position(|e| matches!(&e.kind, Kind::Spawn { id: i, .. } if *i == id))
+            .expect("spawn event");
+        app.follow = false;
+        app.selected = last;
+        // Before the agent exists the selection is clamped...
+        assert!(app.seek(spawned));
+        assert!(!app.world.order.contains(&id));
+        assert!(app.selected < app.world.order.len());
+        // ...and a second seek that still misses it keeps remembering it.
+        assert!(app.seek(spawned / 2));
+        assert!(app.seek(n));
+        assert_eq!(app.world.order[app.selected], id);
+        // Choosing another agent drops the memory.
+        app.seek(spawned);
+        app.select(0);
+        app.seek(n);
+        assert_ne!(app.world.order[app.selected], id);
+    }
+
+    #[test]
+    fn following_selection_is_not_pinned_by_a_seek() {
+        let mut app = loaded(5, 30);
+        let n = app.history.len();
+        assert!(app.seek(n));
+        assert!(app.follow);
+        app.selected = app.world.order.len() - 1;
+        assert!(app.seek(1));
+        assert!(app.seek(n));
+        assert!(app.seek_sel.is_none());
+        assert!(app.selected < app.world.order.len());
     }
 
     #[test]

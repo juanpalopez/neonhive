@@ -1424,8 +1424,24 @@ mod tests {
     #[test]
     fn timeline_never_panics_at_any_size_or_position() {
         let mut empty = App::new(Box::new(NoEvents), Mode::Replay, "none", "none");
-        let mut one = App::new(Box::new(NoEvents), Mode::Replay, "one", "one");
+        let say = |ts: i64| Event {
+            ts,
+            kind: Kind::Text {
+                agent: ROOT.into(),
+                text: "hello".into(),
+            },
+        };
+        let mut one = App::new(
+            Box::new(Fixed(vec![say(5_000)])),
+            Mode::Replay,
+            "one",
+            "one",
+        );
         one.pausable = true;
+        // Many events, one timestamp: a timeline of zero length.
+        let same = vec![say(7_000), say(7_000), say(7_000)];
+        let mut flat = App::new(Box::new(Fixed(same)), Mode::Replay, "flat", "flat");
+        flat.paused = true;
         let mut replay = replay_app(30);
         for (k, w) in (1..220).step_by(7).enumerate() {
             // Start, end, and jumps and steps in between.
@@ -1442,8 +1458,9 @@ mod tests {
             for h in (1..70).step_by(3) {
                 frame(&mut empty, w, h);
                 frame(&mut one, w, h);
+                frame(&mut flat, w, h);
                 frame(&mut replay, w, h);
-                for app in [&mut empty, &mut one, &mut replay] {
+                for app in [&mut empty, &mut one, &mut flat, &mut replay] {
                     app.tick(1.0 / 30.0);
                 }
             }
@@ -1548,6 +1565,14 @@ mod tests {
     impl crate::event::Source for NoEvents {
         fn poll(&mut self) -> Vec<Event> {
             Vec::new()
+        }
+    }
+
+    struct Fixed(Vec<Event>);
+
+    impl crate::event::Source for Fixed {
+        fn poll(&mut self) -> Vec<Event> {
+            std::mem::take(&mut self.0)
         }
     }
 
