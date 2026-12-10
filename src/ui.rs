@@ -1,7 +1,7 @@
 //! Rendering. Everything draws straight into the ratatui buffer.
 
 use crate::app::{
-    log_who, side_width, stream_height, App, Mode, Panel, Space, BODY_MIN_H, BORN_SECS, DYING_SECS,
+    log_who, side_width, stream_height, App, Mode, Panel, BODY_MIN_H, BORN_SECS, DYING_SECS,
     SIDE_MIN_TERM_W, STREAM_MIN_H,
 };
 use crate::caption::{self, Tone};
@@ -335,7 +335,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, app: &App) {
     } else {
         ""
     };
-    let keys = format!(" ? help  tab focus  z full  ↑↓ select/scroll  / search  [ ] < > resize  f follow  c cost  space pause  {step}e captions  +/- speed  r replay  l live  esc back  q quit");
+    let keys = format!(" ? help  tab focus  z full  ↑↓ select/scroll  o i zoom  wasd pan  / search  [ ] < > resize  f follow  c cost  space pause  {step}e captions  +/- speed  r replay  l live  esc back  q quit");
     let mut spans = Vec::new();
     // First, so that it shows at any width.
     if let Some(notice) = app.notice() {
@@ -495,21 +495,32 @@ fn packet_color(kind: PacketKind) -> Rgb {
 }
 
 fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
-    let block = pane_for(
-        " NEURAL TOPOLOGY ",
-        app,
-        Panel::Graph,
-        area.width,
-        Vec::new(),
-    );
+    // Zoomed out: say so, and which way the layout continues past the panel.
+    let mut right = Vec::new();
+    if app.zoomed_out {
+        let more: String = ['←', '→', '↑', '↓']
+            .into_iter()
+            .zip(app.more())
+            .filter_map(|(arrow, on)| on.then_some(arrow))
+            .collect();
+        if !more.is_empty() {
+            right.push((1, Span::styled(format!(" pan {more} "), fg(fx::DIM))));
+        }
+        right.push((2, Span::styled(" zoomed out ", bold(fx::YELLOW))));
+    }
+    let block = pane_for(" NEURAL TOPOLOGY ", app, Panel::Graph, area.width, right);
     let inner = block.inner(area);
     block.render(area, buf);
     if inner.width < 30 || inner.height < 8 {
         return;
     }
     app.view = (inner.width, inner.height);
-    let bw = app.box_w;
-    let space = Space::new(app.view, bw);
+    let (bw, compact) = (app.box_w, app.zoomed_out);
+    // The layout fills the canvas: the panel, or more when zoomed out. The
+    // panel shows the part of it that starts at `viewport`.
+    let space = app.graph_space();
+    let (view_x, view_y) = app.viewport();
+    let origin = (inner.x as i32 - view_x, inner.y as i32 - view_y);
     let clock = app.clock;
     let frame = (clock * 30.0) as u32;
 
@@ -526,8 +537,8 @@ fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
 
     // Node centres in cell coordinates.
     let (rx, ry) = (space.rx, space.ry);
-    let cx = inner.x as f32 + inner.width as f32 / 2.0;
-    let cy = inner.y as f32 + inner.height as f32 / 2.0;
+    let cx = origin.0 as f32 + space.view.0 as f32 / 2.0;
+    let cy = origin.1 as f32 + space.view.1 as f32 / 2.0;
     let pos: HashMap<&str, (f32, f32)> = app
         .nodes
         .iter()
@@ -609,36 +620,31 @@ fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
         )
     });
     for id in ids {
-        let (Some(a), Some(nv), Some(p)) = (
+        let (Some(a), Some(nv), Some((x, y))) = (
             app.world.agents.get(id),
             app.nodes.get(id),
-            pos.get(id.as_str()),
+            app.node_cell(id),
         ) else {
             continue;
         };
-        let x = ((p.0 - bw as f32 / 2.0).round() as i32)
-            .clamp(inner.x as i32, (inner.right() - bw) as i32) as u16;
-        let y =
-            ((p.1 - 1.5).round() as i32).clamp(inner.y as i32, (inner.bottom() - 3) as i32) as u16;
-        let born = ((clock - nv.born) / BORN_SECS).min(1.0) as f32;
-        let dying = nv
-            .dying
-            .map(|d| ((clock - d) / DYING_SECS) as f32)
-            .unwrap_or(0.0);
-        let flash = (1.0 - (clock - nv.flash) / 0.3).clamp(0.0, 1.0) as f32;
-        draw_node(
-            buf,
-            x,
-            y,
-            bw as usize,
-            a,
-            &app.world,
-            *id == selected_id,
+        let look = NodeLook {
+            selected: *id == selected_id,
             clock,
-            born,
-            dying,
-            flash,
-        );
+            born: ((clock - nv.born) / BORN_SECS).min(1.0) as f32,
+            dying: nv
+                .dying
+                .map(|d| ((clock - d) / DYING_SECS) as f32)
+                .unwrap_or(0.0),
+            flash: (1.0 - (clock - nv.flash) / 0.3).clamp(0.0, 1.0) as f32,
+        };
+        // The box is kept inside the canvas; the panel clips it.
+        let at = (inner.x as i32 + x, inner.y as i32 + y);
+        let rows = if compact {
+            vec![node_line(bw as usize, a, &app.world, &look)]
+        } else {
+            node_box(bw as usize, a, &app.world, &look)
+        };
+        draw_node(buf, inner, at, rows, a, &look);
     }
 
     // Scanline sweep.
@@ -716,21 +722,29 @@ fn flag_status(short: &str, budget: usize) -> String {
     .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_node(
-    buf: &mut Buffer,
-    x0: u16,
-    y0: u16,
-    w: usize,
-    a: &Agent,
-    world: &World,
+/// How a node is drawn this frame, apart from what its agent says.
+struct NodeLook {
     selected: bool,
     clock: f64,
+    /// 0..1 while the node appears, 1 after.
     born: f32,
+    /// Above 0 while the node dissolves.
     dying: f32,
+    /// 1..0 after an event on the node.
     flash: f32,
-) {
-    let root = a.id == ROOT;
+}
+
+/// One row of a node: (char, color, bold) per cell.
+type Row = Vec<(char, Rgb, bool)>;
+
+/// Border color of a node, and whether its text is dimmed.
+fn node_colors(a: &Agent, world: &World, look: &NodeLook) -> (Rgb, bool) {
+    let &NodeLook {
+        selected,
+        clock,
+        flash,
+        ..
+    } = look;
     let idle = world.is_idle(a);
     let base = agent_color(a);
     let pulse = 0.8 + 0.2 * ((clock * 5.0 + a.order as f64).sin() as f32);
@@ -746,15 +760,82 @@ fn draw_node(
             }
         }
     };
-    let health = world.health(a);
-    if health.is_flagged() {
+    if world.health(a).is_flagged() {
         border = fx::ORANGE.scale(pulse);
     }
     border = border.mix(fx::WHITE, flash * 0.8);
     if selected {
         border = border.mix(fx::WHITE, 0.45);
     }
-    let dim = a.status != Status::Running || idle;
+    (border, a.status != Status::Running || idle)
+}
+
+/// A zoomed-out node, one row of `w` cells: edge, type glyph, agent type,
+/// as much of the label as fits, a status glyph, edge. The selected node has
+/// solid edges and the root double ones.
+fn node_line(w: usize, a: &Agent, world: &World, look: &NodeLook) -> Row {
+    let root = a.id == ROOT;
+    let (border, dim) = node_colors(a, world, look);
+    let base = agent_color(a);
+    let text = if dim { fx::TEXT.scale(0.55) } else { fx::TEXT };
+    let (left, right) = match (look.selected, root) {
+        (true, _) => ('▐', '▌'),
+        (false, true) => ('║', '║'),
+        (false, false) => ('│', '│'),
+    };
+    let put = |row: &mut Row, s: &str, c: Rgb, b: bool| row.extend(s.chars().map(|ch| (ch, c, b)));
+    // Edges, the type glyph and its space, a space and the status glyph.
+    let room = w.saturating_sub(6);
+    let mut row: Row = vec![(left, border, look.selected)];
+    let name_color = base.mix(fx::WHITE, if dim { 0.0 } else { 0.25 });
+    put(&mut row, if root { "◈ " } else { "◆ " }, name_color, true);
+    let name = if root {
+        clean("MAIN", room)
+    } else {
+        clean(&a.agent_type, room)
+    };
+    let used = name.chars().count();
+    put(&mut row, &name, name_color, true);
+    // The label only when at least three of its characters fit.
+    let label = if a.label.is_empty() { &a.id } else { &a.label };
+    if room >= used + 4 {
+        let style = if look.selected { fx::WHITE } else { text };
+        put(&mut row, " ", text, false);
+        put(&mut row, &clean(label, room - used - 1), style, false);
+    }
+    while row.len() + 3 < w {
+        row.push((' ', text, false));
+    }
+    let health = world.health(a);
+    let (glyph, color) = match a.status {
+        _ if health.is_flagged() => (HEALTH_GLYPH.chars().next().unwrap_or('!'), fx::ORANGE),
+        Status::Running if world.is_idle(a) => ('◌', fx::DIM),
+        Status::Running => {
+            let spin = SPINNER[((look.clock * 12.0) as usize + a.order) % SPINNER.len()];
+            (spin, fx::CYAN.mix(fx::WHITE, look.flash))
+        }
+        Status::Done => ('✔', fx::GREEN.scale(0.6)),
+        Status::Failed => ('✖', fx::RED),
+    };
+    row.push((' ', text, false));
+    row.push((glyph, color, false));
+    row.push((right, border, look.selected));
+    row
+}
+
+/// A node as a box of three rows, `w` cells wide (at least 16).
+fn node_box(w: usize, a: &Agent, world: &World, look: &NodeLook) -> Vec<Row> {
+    let &NodeLook {
+        selected,
+        clock,
+        flash,
+        ..
+    } = look;
+    let root = a.id == ROOT;
+    let idle = world.is_idle(a);
+    let base = agent_color(a);
+    let health = world.health(a);
+    let (border, dim) = node_colors(a, world, look);
     let text = if dim { fx::TEXT.scale(0.55) } else { fx::TEXT };
 
     let (tl, tr, bl, bx, h, v) = if root || selected {
@@ -763,8 +844,6 @@ fn draw_node(
         ('╭', '╮', '╰', '╯', '─', '│')
     };
 
-    // Three rows of (char, color, bold).
-    type Row = Vec<(char, Rgb, bool)>;
     let fill = |row: &mut Row, to: usize| {
         while row.len() < to {
             row.push((h, border, false));
@@ -832,10 +911,28 @@ fn draw_node(
     put(&mut bot, &tokens, text, false);
     fill(&mut bot, w - 1);
     bot.push((bx, border, false));
+    vec![top, mid, bot]
+}
 
+/// Draw a node's rows with their top-left cell at `at`, which may be outside
+/// `clip` (the graph panel): cells outside it are skipped. Applies the
+/// appear and dissolve effects.
+fn draw_node(
+    buf: &mut Buffer,
+    clip: Rect,
+    at: (i32, i32),
+    rows: Vec<Row>,
+    a: &Agent,
+    look: &NodeLook,
+) {
+    let &NodeLook {
+        clock, born, dying, ..
+    } = look;
+    let base = agent_color(a);
     let seed = (clock * 30.0) as u32;
-    for (dy, row) in [top, mid, bot].into_iter().enumerate() {
-        for (dx, (mut ch, mut color, is_bold)) in row.into_iter().take(w).enumerate() {
+    for (dy, row) in rows.into_iter().enumerate() {
+        let w = row.len();
+        for (dx, (mut ch, mut color, is_bold)) in row.into_iter().enumerate() {
             let noise = hash(dx as u32, dy as u32 + a.order as u32 * 3, seed);
             if born < 1.0 && dx as f32 > born * w as f32 {
                 // Materialize: text decodes left to right out of noise.
@@ -854,7 +951,13 @@ fn draw_node(
                 }
                 color = color.scale(1.0 - dying * 0.7);
             }
-            if let Some(cell) = buf.cell_mut((x0 + dx as u16, y0 + dy as u16)) {
+            let (x, y) = (at.0 + dx as i32, at.1 + dy as i32);
+            let inside = (clip.x as i32..clip.right() as i32).contains(&x)
+                && (clip.y as i32..clip.bottom() as i32).contains(&y);
+            if !inside {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((x as u16, y as u16)) {
                 let style = if is_bold { bold(color) } else { fg(color) };
                 cell.set_char(ch).set_style(style.bg(fx::BG.c()));
             }
@@ -1295,7 +1398,7 @@ fn split_chars(s: &str, n: usize) -> (&str, &str) {
     s.split_at(cut)
 }
 
-const HELP: [&str; 38] = [
+const HELP: [&str; 42] = [
     "tab / S-tab  focus next / previous panel",
     "z            full size focused panel, again",
     "             or esc to restore",
@@ -1306,6 +1409,10 @@ const HELP: [&str; 38] = [
     "Home End     (inspector when it has focus)",
     "[ ]          shorter / taller event stream",
     "< >          narrower / wider side column",
+    "o i          graph: zoom out to one-line",
+    "             nodes for every agent / zoom in",
+    "w a s d      zoomed out: pan up, left, down,",
+    "             right when not everything fits",
     "",
     "/            search the event stream:",
     "             agent type or text, ignoring",
@@ -1431,6 +1538,140 @@ mod tests {
                 app.tick(1.0 / 30.0);
                 app.cost_view = !app.cost_view;
             }
+        }
+        // Zoomed out and panned: the demo, then 40 agents, which need a
+        // canvas larger than the panel at most of these sizes.
+        for mut app in [busy_app(), crowded_app(40)] {
+            app.zoom(true);
+            let mut k = 0;
+            for w in (1..220).step_by(7) {
+                for h in (1..70).step_by(3) {
+                    zoom_state(&mut app, k);
+                    frame(&mut app, w, h);
+                    app.tick(1.0 / 30.0);
+                    frame(&mut app, w, h);
+                    k += 1;
+                }
+            }
+            assert!(k >= 12 * 15, "every zoom state ran");
+        }
+    }
+
+    /// Puts the graph in zoom state number `k`: zoomed out three times in
+    /// four, panned to a corner, by a step or not at all, with the selection
+    /// moving, and the graph full size now and then.
+    fn zoom_state(app: &mut App, k: usize) {
+        app.zoom(!k.is_multiple_of(4));
+        let far = i32::MAX;
+        let (dx, dy) = [
+            (0, 0),
+            (far, far),
+            (-far, -far),
+            (1, 0),
+            (0, -1),
+            (-far, far),
+        ][k % 6];
+        app.pan(dx, dy);
+        if k.is_multiple_of(3) {
+            app.select(if k.is_multiple_of(2) { 7 } else { -5 });
+        }
+        app.panes.focus = Panel::Graph;
+        app.panes.maximised = k % 5 == 4;
+        app.help = k % 7 == 6;
+    }
+
+    /// 30 subagents, all running, each with its own type name (`ag00` to
+    /// `ag29`) so a frame shows which ones are on screen.
+    fn swarm_app() -> App {
+        let mut app = App::new(Box::new(NoEvents), Mode::Replay, "swarm", "swarm");
+        for i in 0..30 {
+            let parent = match i % 5 {
+                4 => format!("a{}", i - 1),
+                _ => ROOT.to_string(),
+            };
+            let kind = Kind::Spawn {
+                id: format!("a{i}"),
+                parent,
+                agent_type: format!("ag{i:02}"),
+                label: format!("task {i}"),
+            };
+            apply(&mut app, i as i64, kind);
+        }
+        app
+    }
+
+    /// Issue #3: with 30 active subagents every agent can be put on screen.
+    /// `cargo test wide_swarm_frames -- --nocapture` prints the frames.
+    #[test]
+    fn wide_swarm_frames() {
+        for (w, h) in [(140, 40), (80, 24), (60, 18)] {
+            let mut app = swarm_app();
+            assert_eq!(app.world.running(), 30);
+            // Under about 21 rows the graph panel is too low to be drawn
+            // beside the stream: show it full size there (`z`).
+            app.panes.maximised = h < 21;
+            let settle = |app: &mut App| {
+                frame(app, w, h); // sizes the graph
+                for _ in 0..90 {
+                    app.tick(1.0 / 30.0);
+                }
+                frame(app, w, h)
+            };
+            let zoomed_in = settle(&mut app);
+            assert!(zoomed_in.contains("archived"), "{zoomed_in}");
+            assert!(!zoomed_in.contains("zoomed out"));
+            app.zoom(true);
+            let zoomed_out = settle(&mut app);
+            assert!(zoomed_out.contains("zoomed out"), "{zoomed_out}");
+            assert!(!zoomed_out.contains("archived"), "{zoomed_out}");
+            println!("--- {w}x{h} zoomed in\n{zoomed_in}");
+            println!("--- {w}x{h} zoomed out\n{zoomed_out}");
+
+            // The graph panel's top border, where the pan arrows show.
+            let title = |text: &str| text.lines().nth(1).unwrap_or("").to_string();
+            let on_screen = |text: &str| -> Vec<usize> {
+                (0..30)
+                    .filter(|i| text.contains(&format!("◆ ag{i:02} ")))
+                    .collect()
+            };
+            if (w, h) == (140, 40) {
+                assert_eq!(on_screen(&zoomed_out).len(), 30, "all fit at once");
+                assert!(!title(&zoomed_out).contains(" pan "), "nothing to pan to");
+            }
+            // Selecting any agent puts its node on screen.
+            app.select(-100);
+            for i in 0..30 {
+                app.select(1);
+                let text = settle(&mut app);
+                assert!(on_screen(&text).contains(&i), "{w}x{h} ag{i:02}:\n{text}");
+            }
+            // So does panning, without touching the selection.
+            let mut seen = std::collections::HashSet::new();
+            app.pan(-100, -100);
+            let corner = frame(&mut app, w, h);
+            for row in 0.. {
+                let mut col = 0;
+                loop {
+                    let text = frame(&mut app, w, h);
+                    seen.extend(on_screen(&text));
+                    let before = app.viewport();
+                    app.pan(1, 0);
+                    col += 1;
+                    if app.viewport() == before {
+                        break;
+                    }
+                }
+                let before = app.viewport().1;
+                app.pan(-100, 1);
+                if app.viewport().1 == before {
+                    if row + col > 1 {
+                        assert!(title(&corner).contains(" pan "), "{corner}");
+                        println!("--- {w}x{h} zoomed out, panned to the top left\n{corner}");
+                    }
+                    break;
+                }
+            }
+            assert_eq!(seen.len(), 30, "{w}x{h}: panning misses agents");
         }
     }
 

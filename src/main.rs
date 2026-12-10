@@ -80,6 +80,9 @@ struct Args {
     /// Start with captions on: a plain-language line about each event.
     #[arg(long)]
     captions: bool,
+    /// Start with the graph zoomed out: one-line nodes, every agent.
+    #[arg(long)]
+    zoom_out: bool,
     /// Frame size for --snapshot.
     #[arg(long, default_value = "140x40", value_name = "WxH")]
     size: String,
@@ -230,6 +233,7 @@ fn open(path: &Path, info: Option<&SessionInfo>, args: &Args) -> App {
     };
     let mut app = App::new(source(path), mode, &project, &title);
     app.captions = args.captions;
+    app.zoom(args.zoom_out);
     app.speed_idx = SPEEDS
         .iter()
         .position(|s| *s >= args.speed)
@@ -445,6 +449,7 @@ fn run(term: &mut DefaultTerminal, args: &Args) -> anyhow::Result<()> {
     if args.demo {
         let mut app = demo();
         app.captions = args.captions;
+        app.zoom(args.zoom_out);
         view(term, app)?;
         return Ok(());
     }
@@ -605,6 +610,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
             app.jump_error(-1);
         }
         KeyCode::Char('e') => app.captions = !app.captions,
+        // Graph zoom and pan, whichever panel has focus.
+        KeyCode::Char('o') => app.zoom(true),
+        KeyCode::Char('i') => app.zoom(false),
+        KeyCode::Char('w') => app.pan(0, -1),
+        KeyCode::Char('s') => app.pan(0, 1),
+        KeyCode::Char('a') => app.pan(-1, 0),
+        KeyCode::Char('d') => app.pan(1, 0),
         KeyCode::Char('+' | '=') => {
             app.speed_idx = (app.speed_idx + 1).min(SPEEDS.len() - 1);
         }
@@ -674,6 +686,7 @@ fn snapshot(args: &Args, secs: f64) -> anyhow::Result<()> {
         open(path, None, args)
     };
     app.captions = args.captions;
+    app.zoom(args.zoom_out);
     if let Some(warning) = export_warning(args) {
         eprintln!("{warning}");
     }
@@ -1442,5 +1455,52 @@ mod tests {
         assert_eq!(app.panes.side_w, app::SIDE_MIN_W);
         press(&mut app, KeyCode::Char(']'));
         assert_eq!(app.panes.stream_h, Some(app::STREAM_MIN_H + 1));
+    }
+
+    #[test]
+    fn zoom_and_pan_keys() {
+        let mut app = demo_app();
+        // A graph panel too small for the demo's agents as one-line nodes.
+        app.view = (30, 8);
+        let speed = app.speed_idx;
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.zoomed_out);
+        press(&mut app, KeyCode::Char('o'));
+        assert!(app.zoomed_out, "o zooms out, it does not toggle");
+        for _ in 0..60 {
+            app.tick(1.0 / 30.0);
+        }
+        let (cw, ch) = app.canvas();
+        assert!(cw > 30 && ch > 8, "canvas {cw}x{ch}");
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Char('a'));
+            press(&mut app, KeyCode::Char('w'));
+        }
+        assert_eq!(app.viewport(), (0, 0));
+        assert!(!app.follow, "panning stops following");
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.viewport(), (7, 0));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.viewport(), (7, 2));
+        for _ in 0..40 {
+            press(&mut app, KeyCode::Char('d'));
+            press(&mut app, KeyCode::Char('s'));
+        }
+        assert_eq!(app.viewport(), (i32::from(cw) - 30, i32::from(ch) - 8));
+        press(&mut app, KeyCode::Char('i'));
+        assert!(!app.zoomed_out);
+        assert_eq!(app.viewport(), (0, 0));
+        assert_eq!(app.speed_idx, speed, "zoom keys leave the speed alone");
+        // The query line still takes these letters.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "wasdio");
+        assert_eq!(app.panes.query, "wasdio");
+        assert!(!app.zoomed_out);
+    }
+
+    #[test]
+    fn zoom_out_flag_parses() {
+        assert!(args(&["--demo", "--zoom-out"]).zoom_out);
+        assert!(!args(&["--demo"]).zoom_out);
     }
 }
