@@ -1,5 +1,7 @@
 //! Rendering. Everything draws straight into the ratatui buffer.
 
+mod gantt;
+
 use crate::app::{
     log_who, side_width, stream_height, App, Mode, Panel, Space, BODY_MIN_H, BORN_SECS, DYING_SECS,
     SIDE_MIN_TERM_W, STREAM_MIN_H,
@@ -25,13 +27,13 @@ const GLITCH: [char; 12] = ['▓', '▒', '░', '#', '%', '/', '\\', '0', '1', 
 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// Marks an agent flagged by `crate::health`. Single-width on every terminal,
 /// unlike the warning sign emoji.
-pub(crate) const HEALTH_GLYPH: &str = "▲";
+const HEALTH_GLYPH: &str = "▲";
 
-pub(crate) fn fg(c: Rgb) -> Style {
+fn fg(c: Rgb) -> Style {
     Style::default().fg(c.c())
 }
 
-pub(crate) fn bold(c: Rgb) -> Style {
+fn bold(c: Rgb) -> Style {
     fg(c).add_modifier(Modifier::BOLD)
 }
 
@@ -64,7 +66,7 @@ fn pane(title: &'static str, focused: bool) -> Block<'static> {
 /// right of the top border. Each part has a priority; parts that do not fit
 /// beside the title are dropped, lowest priority first. A maximised panel
 /// adds a restore hint at the lowest priority.
-pub(crate) fn pane_for(
+fn pane_for(
     title: &'static str,
     app: &App,
     p: Panel,
@@ -75,8 +77,7 @@ pub(crate) fn pane_for(
     if focused && app.panes.maximised {
         right.insert(0, (0, Span::styled(" z restore ", fg(fx::DIM))));
     }
-    let left = title.chars().count() + usize::from(focused);
-    let mut room = (area_w as usize).saturating_sub(left + 4);
+    let mut room = title_room(title, app, p, area_w);
     let mut by_rank: Vec<usize> = (0..right.len()).collect();
     by_rank.sort_by_key(|&i| std::cmp::Reverse(right[i].0));
     let mut keep = vec![false; right.len()];
@@ -100,6 +101,12 @@ pub(crate) fn pane_for(
     }
 }
 
+/// Cells [`pane_for`] has for status parts beside `title`.
+fn title_room(title: &str, app: &App, p: Panel, area_w: u16) -> usize {
+    let left = title.chars().count() + usize::from(app.panes.focus == p);
+    (area_w as usize).saturating_sub(left + 4)
+}
+
 pub fn agent_color(a: &Agent) -> Rgb {
     if a.id == ROOT {
         fx::CYAN
@@ -108,7 +115,7 @@ pub fn agent_color(a: &Agent) -> Rgb {
     }
 }
 
-pub(crate) fn status_style(world: &World, a: &Agent) -> (char, &'static str, Rgb) {
+fn status_style(world: &World, a: &Agent) -> (char, &'static str, Rgb) {
     match a.status {
         Status::Running if world.is_idle(a) => ('◌', "IDLE", fx::DIM),
         Status::Running => ('●', "RUNNING", fx::GREEN),
@@ -415,7 +422,7 @@ fn packet_color(kind: PacketKind) -> Rgb {
 
 fn draw_graph(buf: &mut Buffer, area: Rect, app: &mut App) {
     if app.gantt.on {
-        return crate::gantt::draw(buf, area, app);
+        return gantt::draw(buf, area, app);
     }
     let block = pane_for(
         " NEURAL TOPOLOGY ",

@@ -310,22 +310,32 @@ resized.
 Press `t`, or start with `--gantt`, to swap the graph for a Gantt chart: one row per
 agent, subagents under the agent that spawned them, and a bar from when each started
 to when it finished (or to the current replay position while it is still running).
-It shows whether subagents really ran in parallel (the panel title also gives the
-most that ran at once), which one a parent waited for, and where the time went.
-`t` again brings the graph back. The selection keys, the inspector and `z` work as
-in the graph; rows scroll with the selection.
+An agent that finished and was later resumed shows `╌` for the time it was stopped.
+It shows whether subagents really ran in parallel, which one a parent waited for, and
+where the time went. The panel title gives the peak: the most subagents active at
+the same moment, where an idle subagent counts only up to its last activity and a
+resumed one not while it was stopped. `RAN` beside each name is counted the same
+way. `t` again brings the graph back. The selection keys, the inspector and `z` work
+as in the graph; rows scroll with the selection. Rows nested deeper than four levels
+give their depth after the corner (`└5`).
 
 Status reads without colour: the glyph before each name is the one the roster uses
 (`●` running, `◌` idle, `✔` done, `✖` failed, `▲` flagged), a running bar is solid
 and ends in `▶`, a finished one is `▓`, a failed one is `▒` ending in `✖`, and an
 idle agent's bar turns to `░` after its last activity. An agent that ran for less
-than one column of time is a thin `▎`.
+than one column of time is a thin `▎`; it may share its column with a neighbour.
+Otherwise two bars that did not overlap in time never share a column.
 
 A long stretch with no events at all (at least five minutes, and at least a quarter
 of the time that stays on the axis) is cut down to a single `≈` column, as a replay
-skips dead time. The axis says how much was cut at each `≈` and the panel title
-gives the total, so compressed time is never drawn as if it were real time. Times
-on the axis are elapsed time since the session started.
+skips dead time. The panel title gives the number of cuts and the total time cut,
+or only the total in a short form such as `≈13h40 cut` when the panel is narrow; it
+is dropped only when even that does not fit. The axis labels each `≈` with the time
+it cut where there is room, in a short form such as `1h05` when the full one does not
+fit, and leaves the marker alone when neither does. Each stretch between two cuts has its
+own scale (a five-second stretch still gets a column), so compare widths only within
+one stretch; the ticks give elapsed time since the session started, in every
+stretch they fit in.
 
 ### Cost estimates
 

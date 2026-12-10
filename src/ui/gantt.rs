@@ -1,387 +1,49 @@
-//! Gantt view: one row per agent and a bar from its start to its end on a
-//! shared time axis. It shows which agents overlapped, which subagent a
-//! parent waited for, and where the wall time went.
+//! Drawing of the Gantt view: one row per agent and a bar for each stretch
+//! it ran on a shared time axis. It shows which agents overlapped, which
+//! subagent a parent waited for, and where the wall time went.
 //!
-//! Everything here is derived each frame from `World` and the events applied
-//! so far, and uses the world clock (`World::now_ts`), so a replay or a
-//! `--demo --snapshot` gives the same chart every run. The only state kept is
-//! whether the view is on and how far the rows are scrolled ([`State`]).
-//!
-//! Long quiet stretches are cut out of the axis, the way a replay skips dead
-//! time between events (`app::MAX_GAP_SECS`): see [`Axis`]. Every cut is
-//! drawn as one `≈` column with the length cut beside it, so the axis never
-//! passes compressed time off as real time.
+//! The rows, the runs and the axis come from [`crate::timeline`], derived
+//! each frame from `World` on the world clock. Every cut in the axis is
+//! drawn as one `≈` column with the length cut beside it where it fits, and
+//! the total in the panel title, so the axis never passes compressed time
+//! off as real time.
 
+use super::{agent_color, bold, fg, pane_for, status_style, title_room, HEALTH_GLYPH};
 use crate::app::{App, Panel};
-use crate::event::{Event, ROOT};
+use crate::event::ROOT;
 use crate::fx;
-use crate::state::{Agent, Status, World};
-use crate::ui::{agent_color, bold, fg, pane_for, status_style, HEALTH_GLYPH};
+use crate::state::{Status, World};
+use crate::timeline::{self, Axis, Row};
 use crate::util::{clean, fmt_dur};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Span;
 use ratatui::widgets::{Block, Widget};
-use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
 
-/// A stretch with no events is cut only when it is at least this long: the
-/// time after which a silent agent counts as idle (`state::IDLE_MS`). An
-/// agent waiting two minutes for a test run is work, not dead time, and
-/// stays on the axis at full width.
-const GAP_MIN_MS: i64 = 300_000;
-/// ... and at least one part in this many of the time left on the axis.
-/// A shorter one is easy to read at full width, and cutting it would hide
-/// more than it saves.
-const GAP_SHARE: i64 = 4;
-/// At most one cut per this many chart columns; the longest are kept.
-const GAP_PER_COLS: usize = 6;
 /// Columns between elapsed-time ticks on the axis.
 const TICK_COLS: usize = 12;
 /// Marks a cut in the axis, and a bar that runs through one.
 const GAP_GLYPH: char = '≈';
+/// A resumed agent between a finish and the activity that resumed it.
+const STOPPED_GLYPH: char = '╌';
+/// Nesting shown by indent alone; deeper rows also give their depth.
+const INDENT_MAX: usize = 4;
+const TITLE: &str = " AGENT GANTT ";
 
-/// View state of the Gantt view.
-#[derive(Default)]
-pub struct State {
-    /// The graph panel shows the Gantt view instead of the graph.
-    pub on: bool,
-    /// First row shown; the renderer moves it to keep the selection in view.
-    pub scroll: usize,
-}
-
-/// One row of the chart.
-pub struct Row<'a> {
-    pub agent: &'a Agent,
-    /// 0 for the main agent, 1 for its subagents, and so on.
-    pub depth: usize,
-}
-
-/// Agents in row order: every agent directly followed by its subagents, in
-/// spawn order. An agent whose parent is unknown sits under the main agent.
-pub fn rows(world: &World) -> Vec<Row<'_>> {
-    let mut kids: HashMap<&str, Vec<&Agent>> = HashMap::new();
-    for id in &world.order {
-        let Some(a) = world.agents.get(id) else {
-            continue;
-        };
-        if a.id == ROOT {
-            continue;
-        }
-        let parent = a
-            .parent
-            .as_deref()
-            .filter(|p| *p != a.id && world.agents.contains_key(*p))
-            .unwrap_or(ROOT);
-        kids.entry(parent).or_default().push(a);
-    }
-    let mut out = Vec::with_capacity(world.order.len());
-    let mut seen: HashSet<&str> = HashSet::new();
-    // The main agent first; then anything it does not lead to (agents whose
-    // parents form a cycle), so no agent is ever missing from the chart.
-    let starts = std::iter::once(ROOT).chain(world.order.iter().map(String::as_str));
-    for id in starts {
-        let Some(a) = world.agents.get(id) else {
-            continue;
-        };
-        let mut stack = vec![(a, usize::from(id != ROOT))];
-        while let Some((a, depth)) = stack.pop() {
-            if !seen.insert(a.id.as_str()) {
-                continue;
-            }
-            out.push(Row { agent: a, depth });
-            for kid in kids.get(a.id.as_str()).into_iter().flatten().rev() {
-                stack.push((kid, depth + 1));
-            }
-        }
-    }
-    out
-}
-
-/// The selection (an index into `World::order`) `delta` rows away in row
-/// order, which differs from spawn order when subagents are nested.
-pub fn step(world: &World, selected: usize, delta: i32) -> usize {
-    let rows = rows(world);
-    let Some(last) = rows.len().checked_sub(1) else {
-        return selected;
-    };
-    let at = rows
-        .iter()
-        .position(|r| r.agent.order == selected)
-        .unwrap_or(0);
-    let to = (at as i64 + i64::from(delta)).clamp(0, last as i64) as usize;
-    rows[to].agent.order
-}
-
-/// First row to show so that row `sel` is among the `shown` rows on screen,
-/// moving as little as possible from `scroll`.
-pub fn scroll_for(scroll: usize, sel: usize, total: usize, shown: usize) -> usize {
-    let shown = shown.max(1);
-    let scroll = scroll.min(total.saturating_sub(shown));
-    if sel < scroll {
-        sel
-    } else if sel >= scroll + shown {
-        (sel + 1).saturating_sub(shown)
+/// A length in at most five cells, for a cut label where the full one does
+/// not fit: `40s`, `35m`, `2h06`, `150h`.
+fn fmt_short(ms: i64) -> String {
+    let s = ms.max(0) / 1000;
+    let m = s / 60;
+    if m >= 6000 {
+        format!("{}h", m / 60)
+    } else if m >= 60 {
+        format!("{}h{:02}", m / 60, m % 60)
+    } else if m >= 1 {
+        format!("{m}m")
     } else {
-        scroll
-    }
-}
-
-/// When an agent's bar starts and ends: from its spawn (the axis start for
-/// an agent with no start of its own) to its finish, or to `now` while it
-/// is still running.
-fn bar_times(a: &Agent, start: i64, now: i64) -> (i64, i64) {
-    let from = if a.spawned_ts > 0 {
-        a.spawned_ts
-    } else {
-        start
-    };
-    let from = from.clamp(start, now.max(start));
-    (from, a.finished_ts.unwrap_or(now).max(from))
-}
-
-/// The time the chart covers: from the first event or spawn to the world
-/// clock. Both are 0 for a session with nothing in it.
-pub fn span(events: &[Event], world: &World) -> (i64, i64) {
-    let starts = world.agents.values().map(|a| a.spawned_ts);
-    let first = events
-        .iter()
-        .map(|e| e.ts)
-        .chain(starts)
-        .filter(|t| *t > 0)
-        .min();
-    let start = first.unwrap_or(world.now_ts).max(0);
-    (start, world.now_ts.max(start))
-}
-
-/// Stretches of at least [`GAP_MIN_MS`] between `start` and `end` in which
-/// nothing happened: no event, or (for a world built without events) no
-/// agent started, acted or finished.
-pub fn quiet(events: &[Event], world: &World, start: i64, end: i64) -> Vec<(i64, i64)> {
-    let mut points: Vec<i64> = if events.is_empty() {
-        let mut ts: Vec<i64> = world
-            .agents
-            .values()
-            .flat_map(|a| [Some(a.spawned_ts), Some(a.last_ts), a.finished_ts])
-            .flatten()
-            .collect();
-        ts.sort_unstable();
-        ts
-    } else {
-        Vec::new()
-    };
-    points.push(end);
-    let mut out = Vec::new();
-    let mut prev = start;
-    for ts in events.iter().map(|e| e.ts).chain(points) {
-        let ts = ts.clamp(start, end.max(start));
-        if ts.saturating_sub(prev) >= GAP_MIN_MS {
-            out.push((prev, ts));
-        }
-        prev = prev.max(ts);
-    }
-    out
-}
-
-/// Most subagents running at the same moment, up to `now`.
-pub fn peak_parallel(world: &World, start: i64, now: i64) -> usize {
-    let mut edges: Vec<(i64, i32)> = Vec::new();
-    for a in world.agents.values().filter(|a| a.id != ROOT) {
-        let (from, to) = bar_times(a, start, now);
-        edges.push((from, 1));
-        edges.push((to, -1));
-    }
-    // An end sorts before a start at the same instant: two agents that only
-    // touch did not overlap.
-    edges.sort_unstable();
-    let (mut live, mut peak) = (0i32, 0i32);
-    for (_, d) in edges {
-        live += d;
-        peak = peak.max(live);
-    }
-    peak.max(0) as usize
-}
-
-/// A piece of the axis: `cols` columns starting at column `c0`, covering
-/// the time from `t0` to `t1`. A `gap` is quiet time cut down to one column.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Seg {
-    pub c0: usize,
-    pub cols: usize,
-    pub t0: i64,
-    pub t1: i64,
-    pub gap: bool,
-}
-
-/// Cells `c0..c1` of a row.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Bar {
-    pub c0: usize,
-    pub c1: usize,
-    /// The agent ran for less than one column of time; the bar is still one
-    /// cell, drawn with a thin glyph.
-    pub brief: bool,
-}
-
-/// Maps time to chart columns, with long quiet stretches cut to one column.
-///
-/// A replay never waits longer than a fixed time for the next event. The
-/// axis does the same in space: a stretch with no events is cut when it is
-/// at least [`GAP_MIN_MS`] long and at least 1/[`GAP_SHARE`] of the time
-/// that stays on the axis. What is left is laid out in whole columns, in
-/// proportion to its length, so within one piece equal widths are equal
-/// times; pieces on either side of a cut can differ by a rounded column.
-pub struct Axis {
-    pub start: i64,
-    pub end: i64,
-    pub segs: Vec<Seg>,
-    pub cols: usize,
-}
-
-impl Axis {
-    /// An axis from `start` to `end`, `cols` columns wide. `quiet` lists the
-    /// stretches that may be cut, in time order and not overlapping.
-    pub fn new(start: i64, end: i64, quiet: &[(i64, i64)], cols: usize) -> Self {
-        let end = end.max(start);
-        let len = |g: &(i64, i64)| g.1.saturating_sub(g.0);
-        let mut gaps: Vec<(i64, i64)> = quiet
-            .iter()
-            .map(|&(a, b)| (a.clamp(start, end), b.clamp(start, end)))
-            .filter(|g| len(g) >= GAP_MIN_MS)
-            .collect();
-        gaps.sort_by_key(|g| Reverse(len(g)));
-        gaps.truncate(cols / GAP_PER_COLS);
-        // Keeping a gap on the axis adds to the time left, which can make
-        // another gap too short to cut: repeat until nothing changes.
-        loop {
-            let cut = gaps.iter().fold(0i64, |n, g| n.saturating_add(len(g)));
-            let floor = end.saturating_sub(start).saturating_sub(cut) / GAP_SHARE;
-            let before = gaps.len();
-            gaps.retain(|g| len(g) >= floor);
-            if gaps.len() == before {
-                break;
-            }
-        }
-        gaps.sort_unstable();
-
-        let mut spans: Vec<(i64, i64, bool)> = Vec::new();
-        let mut prev = start;
-        for &(a, b) in &gaps {
-            spans.push((prev.min(a), a, false));
-            spans.push((a, b, true));
-            prev = b;
-        }
-        spans.push((prev.min(end), end, false));
-        // One column per gap and at least one per piece between gaps; the
-        // rest is shared out by duration.
-        let extra = cols.saturating_sub(2 * gaps.len() + 1);
-        let total: f64 = spans
-            .iter()
-            .filter(|s| !s.2)
-            .map(|s| (s.1 - s.0) as f64)
-            .sum();
-        let last = spans.len() - 1;
-        let (mut segs, mut c, mut cum, mut given) = (Vec::new(), 0, 0.0, 0usize);
-        for (i, &(t0, t1, gap)) in spans.iter().enumerate() {
-            let width = if gap {
-                1
-            } else {
-                cum += (t1 - t0) as f64;
-                let upto = if i == last {
-                    extra
-                } else if total > 0.0 {
-                    ((cum / total * extra as f64).round() as usize).clamp(given, extra)
-                } else {
-                    given
-                };
-                let w = 1 + upto - given;
-                given = upto;
-                w
-            };
-            segs.push(Seg {
-                c0: c,
-                cols: width,
-                t0,
-                t1,
-                gap,
-            });
-            c += width;
-        }
-        Self {
-            start,
-            end,
-            segs,
-            cols: c,
-        }
-    }
-
-    /// Column position of time `t`, from 0 to `cols`. A piece of no
-    /// duration has two answers: `end` gives its right edge, else its left.
-    fn col(&self, t: i64, end: bool) -> f64 {
-        let t = t.clamp(self.start, self.end);
-        let seg = if end {
-            self.segs.iter().rev().find(|s| t >= s.t0)
-        } else {
-            self.segs.iter().find(|s| t <= s.t1)
-        };
-        let Some(s) = seg else {
-            return if end { self.cols as f64 } else { 0.0 };
-        };
-        let d = (s.t1 - s.t0) as f64;
-        let f = if d > 0.0 {
-            (t - s.t0) as f64 / d
-        } else {
-            f64::from(u8::from(end))
-        };
-        s.c0 as f64 + f.clamp(0.0, 1.0) * s.cols as f64
-    }
-
-    /// The time at the left edge of column `col`.
-    pub fn time_at(&self, col: usize) -> i64 {
-        for s in &self.segs {
-            if col < s.c0 + s.cols {
-                let f = col.saturating_sub(s.c0) as f64 / s.cols.max(1) as f64;
-                return s.t0 + ((s.t1 - s.t0) as f64 * f) as i64;
-            }
-        }
-        self.end
-    }
-
-    /// Whether column `col` stands for cut time.
-    pub fn is_gap(&self, col: usize) -> bool {
-        self.segs.iter().any(|s| s.gap && s.c0 == col)
-    }
-
-    /// The cuts: column and length in milliseconds.
-    pub fn gaps(&self) -> impl Iterator<Item = (usize, i64)> + '_ {
-        self.segs
-            .iter()
-            .filter(|s| s.gap)
-            .map(|s| (s.c0, s.t1 - s.t0))
-    }
-
-    /// The cells of a bar from `from` to `to`: every column the time
-    /// touches, and at least one, so an agent that started and ended in the
-    /// same instant still shows.
-    pub fn bar(&self, from: i64, to: i64) -> Bar {
-        let last = self.cols.saturating_sub(1);
-        let (x0, x1) = (self.col(from, false), self.col(to.max(from), true));
-        let mut c0 = (x0.floor() as usize).min(last);
-        let mut c1 = (x1.ceil() as usize).min(self.cols);
-        if c1 <= c0 {
-            // No width: take the cell it falls in, and never the gap column
-            // when it sits at the start of a cut.
-            if c0 > 0 && self.is_gap(c0) {
-                c0 -= 1;
-            }
-            c1 = c0 + 1;
-        }
-        Bar {
-            c0,
-            c1,
-            brief: x1 - x0 < 1.0 && c1 - c0 == 1,
-        }
+        format!("{s}s")
     }
 }
 
@@ -392,7 +54,8 @@ fn put(buf: &mut Buffer, x: usize, y: u16, ch: char, style: Style) {
 }
 
 /// The axis row: a rule with a `≈` at every cut and the length cut beside
-/// it, and elapsed-time ticks wherever they fit between those.
+/// it (in short form when the full one does not fit), and elapsed-time
+/// ticks in every piece between cuts wherever they fit.
 fn axis_row(axis: &Axis) -> Vec<(char, Style)> {
     let cols = axis.cols;
     let mut row = vec![('─', fg(fx::DIM)); cols];
@@ -402,6 +65,8 @@ fn axis_row(axis: &Axis) -> Vec<(char, Style)> {
     let write = |row: &mut Vec<(char, Style)>, free: &mut Vec<bool>, at: usize, text: &str| {
         let n = text.chars().count();
         let fits = at + n <= cols && (at..(at + n + 1).min(cols)).all(|c| free[c]);
+        // A tick also keeps a free cell before it, off the label of a cut.
+        let fits = fits && (!text.starts_with('┬') || at == 0 || free[at - 1]);
         if fits {
             for (i, ch) in text.chars().enumerate() {
                 row[at + i] = (ch, fg(fx::TEXT));
@@ -415,17 +80,31 @@ fn axis_row(axis: &Axis) -> Vec<(char, Style)> {
         free[c] = false;
     }
     for (c, ms) in axis.gaps() {
-        let text = format!("{} cut", fmt_dur(ms));
-        let n = text.chars().count();
-        // Right of the marker, else left of it, else only the marker (the
-        // panel title still gives the total).
-        if !write(&mut row, &mut free, c + 1, &text) && c > n {
-            write(&mut row, &mut free, c - n - 1, &text);
+        // Right of the marker, else left of it; the full label, else the
+        // short one, else only the marker (the panel title gives the total).
+        for text in [format!("{} cut", fmt_dur(ms)), fmt_short(ms)] {
+            let n = text.chars().count();
+            if write(&mut row, &mut free, c + 1, &text)
+                || (c > n && write(&mut row, &mut free, c - n - 1, &text))
+            {
+                break;
+            }
         }
     }
-    for c in (0..cols).step_by(TICK_COLS) {
-        let text = format!("┬{}", fmt_dur(axis.time_at(c) - axis.start));
-        write(&mut row, &mut free, c, &text);
+    // Each piece between cuts has its own scale, so each gets its own
+    // ticks, from its first free column on.
+    let mut last = String::new();
+    for s in axis.segs.iter().filter(|s| !s.gap) {
+        let mut c = s.c0;
+        while c < s.c0 + s.cols {
+            let text = format!("┬{}", fmt_dur(axis.time_at(c) - axis.start));
+            if text != last && write(&mut row, &mut free, c, &text) {
+                last = text;
+                c += TICK_COLS;
+            } else {
+                c += 1;
+            }
+        }
     }
     row
 }
@@ -447,9 +126,11 @@ fn label(world: &World, row: &Row, selected: bool, ran: i64, width: usize) -> Ve
         0
     };
     let name_w = width.saturating_sub(4 + ran_w);
+    // Deeper than the indent goes, the depth is written after the corner.
     let indent = match row.depth {
         0 => String::new(),
-        d => format!("{}└ ", "  ".repeat((d - 1).min(3))),
+        d if d <= INDENT_MAX => format!("{}└ ", "  ".repeat(d - 1)),
+        d => format!("{}└{d} ", "  ".repeat(INDENT_MAX - 1)),
     };
     let name = if a.id == ROOT {
         "MAIN".to_string()
@@ -480,19 +161,68 @@ fn label(world: &World, row: &Row, selected: bool, ran: i64, width: usize) -> Ve
     out
 }
 
-const LEGEND: &str =
-    " █▶ running  ▓ done  ▒✖ failed  ░ idle  ▲ flagged  ≈ quiet time cut  ▎ under one column";
+const LEGEND: &str = " █▶ running  ▓ done  ▒✖ failed  ░ idle  ╌ stopped, resumed later  \
+▲ flagged  ≈ quiet time cut  ▎ under one column";
+
+/// The parts on the right of the panel title, highest priority first in
+/// the order they are placed: the time cut (it changes how the axis
+/// reads), rows on screen, the peak, then the key hint.
+fn title_parts(
+    room: usize,
+    axis: &Axis,
+    peak: usize,
+    rows: Option<String>,
+) -> Vec<(u8, Span<'static>)> {
+    let mut left = room;
+    let mut take = |forms: [String; 2]| {
+        let [full, short] = forms;
+        let pick = if full.chars().count() <= left {
+            full
+        } else {
+            short
+        };
+        left = left.saturating_sub(pick.chars().count());
+        pick
+    };
+    let cut: i64 = axis.gaps().map(|(_, ms)| ms).sum();
+    let cut = (cut > 0).then(|| {
+        let n = axis.gaps().count();
+        take([
+            format!(" {GAP_GLYPH} {n} cut, {} hidden ", fmt_dur(cut)),
+            format!(" {GAP_GLYPH}{} cut ", fmt_short(cut)),
+        ])
+    });
+    let rows = rows.map(|r| take([r.clone(), r]));
+    let peak = (peak > 0).then(|| {
+        take([
+            format!(" peak active subagents: {peak} "),
+            format!(" peak {peak} active "),
+        ])
+    });
+    let mut right = vec![(1, Span::styled(" t graph ", fg(fx::DIM)))];
+    if let Some(p) = peak {
+        right.push((2, Span::styled(p, fg(fx::TEXT))));
+    }
+    if let Some(c) = cut {
+        right.push((4, Span::styled(c, fg(fx::YELLOW))));
+    }
+    if let Some(r) = rows {
+        right.push((3, Span::styled(r, fg(fx::TEXT))));
+    }
+    right
+}
 
 /// Draw the Gantt view into the graph panel's area.
 pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
     let world = &app.world;
-    let rows = rows(world);
-    let (start, now) = span(app.applied(), world);
+    let rows = timeline::rows(world);
+    let (start, now) = timeline::span(app.applied(), world);
     let inner = Block::bordered().inner(area);
     let width = inner.width as usize;
     let label_w = (width / 3).clamp(16, 36).min(width);
     let cols = width.saturating_sub(label_w + 1);
-    let axis = Axis::new(start, now, &quiet(app.applied(), world, start, now), cols);
+    let quiet = timeline::quiet(app.applied(), world, start, now);
+    let axis = Axis::new(start, now, &quiet, cols);
 
     let legend = inner.height >= 8;
     let shown = (inner.height as usize).saturating_sub(1 + usize::from(legend));
@@ -500,26 +230,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
         .iter()
         .position(|r| r.agent.order == app.selected)
         .unwrap_or(0);
-    let scroll = scroll_for(app.gantt.scroll, sel, rows.len(), shown.max(1));
+    let scroll = timeline::scroll_for(app.gantt.scroll, sel, rows.len(), shown.max(1));
 
-    let mut right = vec![(1, Span::styled(" t graph ", fg(fx::DIM)))];
-    let peak = peak_parallel(world, start, now);
-    if peak > 0 {
-        let text = format!(" peak {peak} at once ");
-        right.push((3, Span::styled(text, fg(fx::TEXT))));
-    }
-    let cut: i64 = axis.gaps().map(|(_, ms)| ms).sum();
-    if cut > 0 {
-        let n = axis.gaps().count();
-        let text = format!(" {GAP_GLYPH} {n} cut, {} hidden ", fmt_dur(cut));
-        right.push((2, Span::styled(text, fg(fx::YELLOW))));
-    }
-    if rows.len() > shown {
+    let peak = timeline::peak_parallel(world, start, now);
+    let paged = (rows.len() > shown).then(|| {
         let to = (scroll + shown).min(rows.len());
-        let text = format!(" rows {}-{to} of {} ", scroll + 1, rows.len());
-        right.push((4, Span::styled(text, fg(fx::TEXT))));
-    }
-    pane_for(" AGENT GANTT ", app, Panel::Graph, area.width, right).render(area, buf);
+        format!(" rows {}-{to} of {} ", scroll + 1, rows.len())
+    });
+    let room = title_room(TITLE, app, Panel::Graph, area.width);
+    let right = title_parts(room, &axis, peak, paged);
+    pane_for(TITLE, app, Panel::Graph, area.width, right).render(area, buf);
     app.gantt.scroll = scroll;
     if cols < 6 || shown == 0 {
         return;
@@ -536,64 +256,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
 
     for (i, row) in rows.iter().enumerate().skip(scroll).take(shown) {
         let y = inner.y + 1 + (i - scroll) as u16;
-        let a = row.agent;
         let selected = i == sel;
-        let (from, to) = bar_times(a, start, now);
         if selected {
             let line = Rect::new(inner.x, y, inner.width, 1);
             buf.set_style(line, Style::default().bg(fx::GRID.c()));
         }
-        let cells = label(world, row, selected, to - from, label_w);
+        let ran = timeline::ran(world, row.agent, start, now);
+        let cells = label(world, row, selected, ran, label_w);
         for (c, (ch, style)) in cells.into_iter().enumerate() {
             put(buf, x0 + c, y, ch, style);
         }
-
-        let idle = world.is_idle(a);
-        let base = if world.health(a).is_flagged() {
-            fx::ORANGE
-        } else if a.status == Status::Failed {
-            fx::RED
-        } else {
-            agent_color(a)
-        };
-        let color = match a.status {
-            Status::Running if !idle => base,
-            Status::Failed => base,
-            _ => base.scale(0.55),
-        };
-        let color = if selected {
-            color.mix(fx::WHITE, 0.35)
-        } else {
-            color
-        };
-        let (fill, cap) = match a.status {
-            Status::Running if idle => ('█', None),
-            Status::Running => ('█', Some('▶')),
-            Status::Done => ('▓', None),
-            Status::Failed => ('▒', Some('✖')),
-        };
-        let bar = axis.bar(from, to);
-        // An idle agent's bar thins out after its last activity.
-        let quiet_from = if idle {
-            axis.bar(from, a.last_ts.clamp(from, to)).c1
-        } else {
-            bar.c1
-        };
-        for c in 0..axis.cols {
-            let inside = c >= bar.c0 && c < bar.c1;
-            let (ch, style) = match (inside, axis.is_gap(c)) {
-                (true, true) => (GAP_GLYPH, fg(color)),
-                (false, true) => ('┆', fg(fx::DIM)),
-                (false, false) => continue,
-                (true, false) if bar.brief => ('▎', fg(color)),
-                (true, false) if c + 1 == bar.c1 && c > bar.c0 && cap.is_some() => {
-                    (cap.unwrap_or(fill), bold(color))
-                }
-                (true, false) if c >= quiet_from => ('░', fg(color)),
-                (true, false) => (fill, fg(color)),
-            };
-            put(buf, chart_x + c, y, ch, style);
-        }
+        draw_bar(buf, chart_x, y, world, row, &axis, selected);
     }
 
     if rows.len() <= 1 && shown >= 3 {
@@ -605,11 +278,81 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut App) {
     }
 }
 
+/// One row's bar: a stretch per run, `╌` where a resumed agent was stopped,
+/// `░` after an idle agent's last activity, and the status cap on the last
+/// cell (also when that cell is a cut).
+fn draw_bar(
+    buf: &mut Buffer,
+    x: usize,
+    y: u16,
+    world: &World,
+    row: &Row,
+    axis: &Axis,
+    selected: bool,
+) {
+    let a = row.agent;
+    let idle = world.is_idle(a);
+    let base = if world.health(a).is_flagged() {
+        fx::ORANGE
+    } else if a.status == Status::Failed {
+        fx::RED
+    } else {
+        agent_color(a)
+    };
+    let color = match a.status {
+        Status::Running if !idle => base,
+        Status::Failed => base,
+        _ => base.scale(0.55),
+    };
+    let color = if selected {
+        color.mix(fx::WHITE, 0.35)
+    } else {
+        color
+    };
+    let (fill, cap) = match a.status {
+        Status::Running if idle => ('█', None),
+        Status::Running => ('█', Some('▶')),
+        Status::Done => ('▓', None),
+        Status::Failed => ('▒', Some('✖')),
+    };
+    let runs = timeline::runs(a, axis.start, axis.end);
+    let bars: Vec<_> = runs.iter().map(|&(f, t)| axis.bar(f, t)).collect();
+    let (Some(first), Some(&(from, to))) = (bars.first().copied(), runs.last()) else {
+        return;
+    };
+    let last = bars.len() - 1;
+    let end = bars[last];
+    // An idle agent's bar thins out after its last activity.
+    let quiet_from = if idle {
+        axis.bar(from, a.last_ts.clamp(from, to)).c1
+    } else {
+        end.c1
+    };
+    for c in 0..axis.cols {
+        let gap = axis.is_gap(c);
+        let run = bars.iter().position(|b| c >= b.c0 && c < b.c1);
+        let (ch, style) = match run {
+            Some(i) if bars[i].brief => ('▎', fg(color)),
+            Some(i) if i == last && c + 1 == end.c1 && c > end.c0 && cap.is_some() => {
+                (cap.unwrap_or(fill), bold(color))
+            }
+            Some(_) if gap => (GAP_GLYPH, fg(color)),
+            Some(i) if i == last && c >= quiet_from => ('░', fg(color)),
+            Some(_) => (fill, fg(color)),
+            None if gap => ('┆', fg(fx::DIM)),
+            None if c >= first.c0 && c < end.c1 => (STOPPED_GLYPH, fg(color.scale(0.7))),
+            None => continue,
+        };
+        put(buf, x + c, y, ch, style);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::Mode;
-    use crate::event::{Kind, Source};
+    use crate::event::{Event, Kind, Source};
+    use crate::timeline::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -678,9 +421,19 @@ mod tests {
         Axis::new(start, now, &quiet, cols)
     }
 
+    /// The cells from an agent's first start to its last end.
     fn bar_of(app: &App, axis: &Axis, id: &str) -> Bar {
-        let (from, to) = bar_times(&app.world.agents[id], axis.start, axis.end);
-        axis.bar(from, to)
+        let runs = runs(&app.world.agents[id], axis.start, axis.end);
+        axis.bar(runs[0].0, runs[runs.len() - 1].1)
+    }
+
+    /// The chart cells of a row: what follows the label and its gap.
+    fn chart(frame: &str, needle: &str, label_w: usize) -> String {
+        line(frame, needle)
+            .chars()
+            .skip(1 + label_w + 1)
+            .take_while(|c| *c != '│')
+            .collect()
     }
 
     /// The row of a frame that holds `needle`.
@@ -789,6 +542,19 @@ mod tests {
         );
         assert!(a.c0 < b.c1 && b.c0 < a.c1, "a and b overlap: {a:?} {b:?}");
         assert!(c.c0 >= b.c1, "c starts after b ended: {b:?} {c:?}");
+        // Sequential agents never share a column, however close the finish
+        // of one and the start of the next, at any width.
+        for cols in 6..200 {
+            let axis = Axis::new(T0, T0 + 300_000, &[], cols);
+            for k in 0..60 {
+                let stop = T0 + 1_000 + k * 4_877;
+                let first = axis.bar(T0 + 1_000, stop);
+                let next = axis.bar(stop + 100, T0 + 300_000);
+                // A bar under one column may have to share its cell.
+                let brief = first.brief || next.brief;
+                assert!(brief || first.c1 <= next.c0, "{cols}: {first:?} {next:?}");
+            }
+        }
         // The child ran inside its parent.
         let kid = bar_of(&app, &axis, "kid");
         assert!(a.c0 <= kid.c0 && kid.c1 <= a.c1, "{a:?} {kid:?}");
@@ -1068,24 +834,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn never_panics_at_any_terminal_size() {
-        // A crowded session three levels deep, with cuts in the axis.
+    /// A crowded session up to seven levels deep, with a resumed agent and
+    /// two hours of silence that stay cut at every width with room for it.
+    fn crowd() -> Vec<Event> {
+        let late = 130 * MIN;
         let mut events = session();
         for i in 0..150i64 {
-            let parent = match i % 3 {
+            let parent = match i % 7 {
                 0 => ROOT.to_string(),
                 _ => format!("n{}", i - 1),
             };
-            let at = 300_000 + i * 90_000;
+            let at = 300_000 + i * 1_000;
             events.push(spawn(at, &format!("n{i}"), &parent));
             if i % 4 == 3 {
                 events.push(finish(at + 500, &format!("n{i}"), i % 8 == 3));
             }
         }
+        // n3 finished; it acts again after the silence.
+        events.push(tool(late + 60_000, "n3"));
         events.sort_by_key(|e| e.ts);
-        let mut app = app(events);
-        let mut k = 0;
+        events
+    }
+
+    #[test]
+    fn never_panics_at_any_terminal_size() {
+        let mut app = app(crowd());
+        assert!(app.world.agents["n3"].resumed);
+        for cols in 6..220 {
+            assert!(axis_of(&app, cols).gaps().count() >= 1, "{cols} cols");
+        }
+        let (mut k, mut scrolled, mut cut) = (0, 0, 0);
         for w in (1..220).step_by(7) {
             for h in (1..70).step_by(3) {
                 app.panes.maximised = k % 3 == 0;
@@ -1094,10 +872,15 @@ mod tests {
                 app.captions = k % 2 == 0;
                 app.selected = (k * 37) % app.world.order.len();
                 app.gantt.scroll = [0, 3, usize::MAX][k % 3];
-                frame(&mut app, w, h);
+                let text = frame(&mut app, w, h);
+                scrolled += usize::from(app.gantt.scroll > 0);
+                cut += usize::from(text.contains('≈'));
                 k += 1;
             }
         }
+        // The sweep drew rows scrolled away from the top, and cuts.
+        assert!(scrolled > 50, "{scrolled} scrolled frames");
+        assert!(cut > 50, "{cut} frames with a cut");
     }
 
     #[test]
@@ -1105,7 +888,7 @@ mod tests {
         let mut app = app(session());
         let chart = frame(&mut app, 140, 40);
         assert!(chart.contains("▸ AGENT GANTT") && !chart.contains("NEURAL TOPOLOGY"));
-        assert!(chart.contains("t graph") && chart.contains("peak 3 at once"));
+        assert!(chart.contains("t graph") && chart.contains("peak active subagents: 3"));
         // Same world and clock: the same frame again.
         assert_eq!(chart, frame(&mut app, 140, 40));
         app.gantt.on = false;
@@ -1113,14 +896,257 @@ mod tests {
         assert!(graph.contains("NEURAL TOPOLOGY") && !graph.contains("AGENT GANTT"));
     }
 
-    /// Frames for review: `cargo test gantt::tests::review_frames --
-    /// --nocapture` prints the synthetic session with a cut in its axis.
+    /// Frames for review: `cargo test ui::gantt::tests::review_frames --
+    /// --nocapture` prints the sessions with a cut and with a resumed agent.
     #[test]
     fn review_frames() {
         for (w, h) in [(140, 40), (60, 16), (200, 50)] {
-            let mut app = app(session());
-            app.selected = 1;
-            println!("--- {w}x{h}\n{}", frame(&mut app, w, h));
+            for events in [session(), resumed(), many_cuts()] {
+                let mut app = app(events);
+                app.selected = 1;
+                let text = frame(&mut app, w, h);
+                println!("--- {w}x{h}\n{text}");
+                assert!(text.contains("AGENT GANTT"), "{text}");
+                assert!(text.contains('≈') || !text.contains("cut"), "{text}");
+            }
         }
+    }
+
+    /// `a` finishes, `b` runs, then `a` acts again: they never overlapped.
+    fn resumed() -> Vec<Event> {
+        vec![
+            tool(0, ROOT),
+            spawn(1_000, "a", ROOT),
+            finish(60_000, "a", true),
+            spawn(61_000, "b", ROOT),
+            finish(200_000, "b", true),
+            tool(240_000, "a"),
+        ]
+    }
+
+    #[test]
+    fn resumed_agent_is_not_drawn_running_while_it_was_stopped() {
+        let mut app = app(resumed());
+        let (start, now) = span(app.applied(), &app.world);
+        let a = &app.world.agents["a"];
+        assert_eq!(
+            runs(a, start, now),
+            [(T0 + 1_000, T0 + 60_000), (T0 + 240_000, T0 + 240_000)]
+        );
+        assert_eq!(peak_parallel(&app.world, start, now), 1);
+        assert_eq!(ran(&app.world, a, start, now), 59_000);
+        let text = frame(&mut app, 140, 40);
+        assert!(text.contains("peak active subagents: 1"), "{text}");
+        let row = chart(&text, "└ type-a ", 32);
+        let b = chart(&text, "└ type-b ", 32);
+        // Stopped while b ran: no cell of a's run is in b's columns.
+        for (ca, cb) in row.chars().zip(b.chars()) {
+            assert!(!(ca == '█' && cb == '▓'), "{text}");
+        }
+        assert!(row.contains("█╌") && row.contains('╌'), "{text}");
+        assert!(line(&text, "└ type-a ").contains("00:59"), "{text}");
+    }
+
+    #[test]
+    fn agents_in_turn_within_one_column_do_not_share_it() {
+        let mut app = app(vec![
+            tool(0, ROOT),
+            spawn(1_000, "a", ROOT),
+            finish(100_500, "a", true),
+            spawn(100_600, "b", ROOT),
+            finish(300_000, "b", true),
+        ]);
+        let axis = axis_of(&app, 60);
+        let (a, b) = (bar_of(&app, &axis, "a"), bar_of(&app, &axis, "b"));
+        assert!(a.c1 <= b.c0, "{a:?} {b:?}");
+        assert_eq!(peak_parallel(&app.world, axis.start, axis.end), 1);
+        let text = frame(&mut app, 140, 40);
+        let (ra, rb) = (chart(&text, "└ type-a", 32), chart(&text, "└ type-b", 32));
+        for (ca, cb) in ra.chars().zip(rb.chars()) {
+            assert!(ca == ' ' || cb == ' ', "{text}");
+        }
+    }
+
+    /// Eight quiet stretches of 60 to 130 minutes, 5 s of activity between.
+    fn many_cuts() -> Vec<Event> {
+        let mut events = vec![tool(0, ROOT)];
+        let mut at = 0;
+        for k in 0..8 {
+            at += (60 + k * 10) * MIN;
+            events.push(tool(at, ROOT));
+            at += 5_000;
+            events.push(tool(at, ROOT));
+        }
+        events
+    }
+
+    #[test]
+    fn every_cut_keeps_its_length_on_screen() {
+        let mut app = app(many_cuts());
+        let total: i64 = (0..8).map(|k| (60 + k * 10) * MIN).sum();
+        for (w, h) in [(100, 30), (60, 16), (140, 40), (200, 60)] {
+            let text = frame(&mut app, w, h);
+            let title = text.lines().nth(1).unwrap_or_default();
+            // As many cuts as fit, and how much they hid.
+            let head = line(&text, "AGENT  ");
+            let n = head.matches('≈').count();
+            let cut: i64 = (8 - n as i64..8).map(|k| (60 + k * 10) * MIN).sum();
+            let long = format!("≈ {n} cut, {} hidden", crate::util::fmt_dur(cut));
+            let short = format!("≈{} cut", fmt_short(cut));
+            assert!(n > 0 && cut <= total, "{w}x{h}\n{text}");
+            assert!(
+                title.contains(&long) || title.contains(&short),
+                "{w}x{h}\n{text}"
+            );
+        }
+        // With room for one cut per six columns, each marker is labelled.
+        let axis = axis_of(&app, 65);
+        assert_eq!(axis.gaps().count(), 8);
+        let row: String = axis_row(&axis).iter().map(|c| c.0).collect();
+        for (c, ms) in axis.gaps() {
+            let label = fmt_short(ms);
+            let after: String = row.chars().skip(c + 1).take(label.len()).collect();
+            let left = c.saturating_sub(label.len() + 1);
+            let before: String = row.chars().skip(left).take(label.len()).collect();
+            assert!(after == label || before == label, "{c} {label}: {row}");
+        }
+        assert_eq!(fmt_short(65 * MIN), "1h05");
+        assert_eq!(fmt_short(35 * MIN), "35m");
+        assert_eq!(fmt_short(40_000), "40s");
+        assert_eq!(fmt_short(150 * 60 * MIN), "150h");
+    }
+
+    #[test]
+    fn activity_out_of_time_order_is_never_inside_a_cut() {
+        let mut app = app(vec![
+            tool(0, ROOT),
+            tool(60_000, ROOT),
+            tool(100 * MIN, ROOT),
+            tool(101 * MIN, ROOT),
+            spawn(50 * MIN, "x", ROOT),
+            tool(50 * MIN + 30_000, "x"),
+            finish(51 * MIN, "x", true),
+        ]);
+        let (start, now) = span(app.applied(), &app.world);
+        let at = T0 + 50 * MIN + 30_000;
+        let quiet = quiet(app.applied(), &app.world, start, now);
+        assert!(quiet.iter().all(|q| at < q.0 || at > q.1), "{quiet:?}");
+        let axis = axis_of(&app, 80);
+        assert_eq!(axis.gaps().count(), 2, "{:?}", axis.segs);
+        let x = bar_of(&app, &axis, "x");
+        assert!(
+            (x.c0..x.c1).all(|c| !axis.is_gap(c)),
+            "{x:?} {:?}",
+            axis.segs
+        );
+        frame(&mut app, 140, 40);
+        // A bar never runs past the replay position.
+        let x = &app.world.agents["x"];
+        assert_eq!(
+            runs(x, start, T0 + 50 * MIN + 10_000).last().unwrap().1,
+            T0 + 50 * MIN + 10_000
+        );
+    }
+
+    #[test]
+    fn each_piece_between_cuts_gets_its_own_ticks() {
+        // 11 minutes, a two-hour cut, 21 minutes, another, then 23. The
+        // middle piece holds no multiple of the tick spacing a label fits at.
+        let quiet = [
+            (T0 + 11 * MIN, T0 + 131 * MIN),
+            (T0 + 152 * MIN, T0 + 272 * MIN),
+        ];
+        let axis = Axis::new(T0, T0 + 295 * MIN, &quiet, 60);
+        let pieces: Vec<&Seg> = axis.segs.iter().filter(|s| !s.gap).collect();
+        assert_eq!(
+            pieces.iter().map(|s| s.cols).collect::<Vec<_>>(),
+            [12, 22, 24]
+        );
+        let row: Vec<char> = axis_row(&axis).iter().map(|c| c.0).collect();
+        for s in pieces {
+            let ticks = row[s.c0..s.c0 + s.cols]
+                .iter()
+                .filter(|c| **c == '┬')
+                .count();
+            assert!(ticks >= 1, "{s:?}: {}", row.iter().collect::<String>());
+        }
+    }
+
+    #[test]
+    fn a_cap_at_a_cut_is_still_drawn() {
+        let mut app = app(vec![
+            tool(0, ROOT),
+            spawn(1_000, "f", ROOT),
+            tool(60_000, ROOT),
+            finish(120 * MIN, "f", false),
+            tool(121 * MIN, ROOT),
+        ]);
+        let axis = axis_of(&app, 60);
+        let (col, _) = axis.gaps().next().expect("a cut");
+        assert_eq!(bar_of(&app, &axis, "f").c1, col + 1);
+        let text = frame(&mut app, 140, 40);
+        assert!(chart(&text, "└ type-f", 32).contains('✖'), "{text}");
+    }
+
+    #[test]
+    fn idle_agents_count_up_to_their_last_activity() {
+        let mut app = app(vec![
+            spawn(0, "a", ROOT),
+            tool(MIN, "a"),
+            spawn(60 * MIN, "b", ROOT),
+            tool(61 * MIN, "b"),
+            spawn(120 * MIN, "c", ROOT),
+            tool(121 * MIN, "c"),
+        ]);
+        let (start, now) = span(app.applied(), &app.world);
+        assert!(app.world.is_idle(&app.world.agents["a"]));
+        assert_eq!(peak_parallel(&app.world, start, now), 1);
+        assert_eq!(ran(&app.world, &app.world.agents["a"], start, now), MIN);
+        let text = frame(&mut app, 140, 40);
+        assert!(text.contains("peak active subagents: 1"), "{text}");
+        let row = line(&text, "└ type-a");
+        assert!(row.contains("01:00") && row.contains('░'), "{text}");
+    }
+
+    #[test]
+    fn one_instant_seen_later_has_a_plain_axis() {
+        let mut app = app(vec![tool(0, ROOT)]);
+        app.world.now_ts = T0 + 30 * MIN;
+        let axis = axis_of(&app, 58);
+        assert_eq!(axis.gaps().count(), 0);
+        let text = frame(&mut app, 140, 40);
+        let head = line(&text, "AGENT  ");
+        assert_eq!(head.matches("┬30:00").count(), 0, "{text}");
+        assert!(
+            head.contains("┬00:00") && head.matches('┬').count() >= 3,
+            "{text}"
+        );
+        let main = chart(&text, " MAIN", 32);
+        assert!(main.starts_with('█') && main.contains("░░░"), "{text}");
+    }
+
+    #[test]
+    fn rows_deeper_than_the_indent_give_their_depth() {
+        let mut events = vec![spawn(0, "d1", ROOT)];
+        events.extend((2..=7).map(|d| spawn(d * 1_000, &format!("d{d}"), &format!("d{}", d - 1))));
+        let mut app = app(events);
+        let text = frame(&mut app, 200, 60);
+        let mut prefixes = Vec::new();
+        for d in 1..=7 {
+            let row = line(&text, &format!("type-d{d} · task"));
+            let at = row.find("type-").unwrap();
+            prefixes.push(row[..at].to_string());
+        }
+        prefixes.sort();
+        prefixes.dedup();
+        assert_eq!(prefixes.len(), 7, "{text}");
+        assert!(
+            line(&text, "type-d7 · task").contains("└7 type-d7"),
+            "{text}"
+        );
+        assert!(
+            line(&text, "type-d4 · task").contains("      └ type-d4"),
+            "{text}"
+        );
     }
 }
