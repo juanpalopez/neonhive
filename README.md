@@ -52,7 +52,8 @@ neonhive --demo
 
 - **Cost estimates.** Estimated cost per agent, per agent type and for the whole session, and how much of it the subagents spent. See [Cost estimates](#cost-estimates).
 - **Stuck and loop detection.** Agents that repeat the exact same tool call in quick succession (polling with pauses between calls does not count), fail several calls in a row or go silent mid-task are flagged in orange on the graph, in the roster and in the inspector, which says why. Works in replay too.
-- **Session reports.** `neonhive report` prints a Markdown or JSON summary of a session: tokens by kind, estimated cost, an agent table, most used tools, failures and health flags. Paste it into a pull request or feed it to a script.
+- **Session reports.** `neonhive report` prints a Markdown or JSON summary of a session: tokens by kind, estimated cost, an agent table, most used tools, failures, health flags and the audit trail. Paste it into a pull request or feed it to a script.
+- **Audit trail.** What each agent did on the machine: commands run, files read, files written or edited, URLs fetched and web searches. In the inspector (`AUDIT`, at the end; press `z` on the focused inspector for the whole list) and in `neonhive report`. See [Session reports](#session-reports).
 - **Watchdog.** `neonhive watch` follows a session with no UI and prints one line per alert: an agent failed, an agent is looping, erroring or stalled, or the session passed a token or cost budget. Exit codes make it usable in scripts and CI. See [Watching a session](#watching-a-session).
 
 ### Safe to run
@@ -185,6 +186,27 @@ estimated cost), a token table split into input, output, cache write (5-minute a
 per agent, the ten most used tools, a list of failed agents and agents with tool
 errors, and the agents flagged as looping, erroring or stalled, with the reason. It
 renders on GitHub.
+
+The report ends with the audit trail: for each agent, the commands it ran, the
+files it read, the files it wrote or edited and its network use (URLs fetched,
+web searches), most recent first, with how often each was used. Paths inside the
+session's working directory are shown relative to it, and paths under your home
+directory start with `~`. Markdown lists up to 10 entries of each kind per
+agent; JSON carries up to 200 entries per agent in `agents[].audit.entries`
+(`kind`, `target`, `count`, `last_ms`), with complete call counts per kind in
+`agents[].audit.calls` and, for the session, in `audit.calls`. On a long session
+only the 200 most recently used entries of an agent are kept and
+`agents[].audit.dropped` counts the rest.
+
+The report never includes prompts, agent output or tool results. The audit trail
+does show commands, paths and URLs, each cut to 160 characters, with URL
+credentials, query strings and fragments removed. A command can still contain a
+secret, so read that section before you paste a report somewhere public, or
+print the report without it:
+
+```sh
+neonhive report --no-audit
+```
 
 - **Start and duration** run from the first prompt to the last event. A session
   with no timestamps shows `-` (`null` in JSON).

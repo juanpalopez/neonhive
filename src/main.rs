@@ -98,6 +98,10 @@ enum Command {
         /// Print JSON instead of Markdown.
         #[arg(long)]
         json: bool,
+        /// Leave out the audit trail (commands run, paths read and written,
+        /// URLs fetched), for a report that is shared.
+        #[arg(long)]
+        no_audit: bool,
     },
     /// Follow a session without a UI and print one line per alert: a failed
     /// agent, a looping, erroring or stalled one, a passed budget.
@@ -157,8 +161,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(Command::Watch { session, opts }) = &args.command {
         std::process::exit(watch_session(session.as_deref(), opts));
     }
-    if let Some(Command::Report { session, json }) = &args.command {
-        return report(session.as_deref(), *json);
+    if let Some(Command::Report {
+        session,
+        json,
+        no_audit,
+    }) = &args.command
+    {
+        return report(session.as_deref(), *json, !*no_audit);
     }
     let colorterm = std::env::var("COLORTERM").unwrap_or_default();
     fx::set_truecolor(
@@ -226,7 +235,7 @@ fn open(path: &Path, info: Option<&SessionInfo>, args: &Args) -> App {
 const REPORT_SCAN: usize = 20;
 
 /// Prints a session report to stdout. No UI, no animation.
-fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
+fn report(session: Option<&Path>, json: bool, audit: bool) -> anyhow::Result<()> {
     let sessions = all_sessions();
     // A one-shot read: the file is taken as complete, last line included.
     let read = |p: &Path| source(p).poll_to_end();
@@ -281,10 +290,11 @@ fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
     };
     let mut world = state::World::new(&title);
     report::load(&mut world, &events);
-    let mut text = if json {
-        report::json(&world)
-    } else {
-        report::markdown(&world)
+    let mut text = match (json, audit) {
+        (true, true) => report::json(&world),
+        (true, false) => report::json_with(&world, false),
+        (false, true) => report::markdown(&world),
+        (false, false) => report::markdown_with(&world, false),
     };
     if !text.ends_with('\n') {
         text.push('\n');

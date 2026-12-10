@@ -19,7 +19,7 @@
 //! contract, so parsing is tolerant: unknown lines and fields are skipped.
 
 use crate::claude::SessionInfo;
-use crate::event::{Event, Kind, Source, Tokens, ROOT};
+use crate::event::{tidy_path, Access, Audit, Event, Kind, Source, Tokens, ROOT};
 use crate::util::{clean, parse_ts, str_hash64};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -364,6 +364,10 @@ struct State {
     execs: HashMap<String, Pending>,
     /// The latest `exec` call still running: completed items belong to it.
     open_exec: Option<String>,
+    /// Working directory the session last named, and the home directory:
+    /// audit paths are shown relative to them.
+    cwd: String,
+    home: String,
 }
 
 struct Pending {
@@ -424,6 +428,8 @@ impl State {
             shown: HashSet::new(),
             execs: HashMap::new(),
             open_exec: None,
+            cwd: String::new(),
+            home: std::env::var("HOME").unwrap_or_default(),
         }
     }
 
@@ -440,6 +446,9 @@ impl State {
                 self.last_ts = ts;
             }
             let p = &v["payload"];
+            if let ("session_meta" | "turn_context", Some(cwd)) = (kind, p["cwd"].as_str()) {
+                self.cwd = cwd.to_string();
+            }
             match kind {
                 "session_meta" => {
                     if let Some(id) = p["id"].as_str() {
@@ -475,7 +484,15 @@ impl State {
         });
     }
 
-    fn tool(&self, out: &mut Vec<Event>, ts: i64, tool: String, detail: &str, key: u64) {
+    fn tool(
+        &self,
+        out: &mut Vec<Event>,
+        ts: i64,
+        tool: String,
+        detail: &str,
+        key: u64,
+        audit: Audit,
+    ) {
         out.push(Event {
             ts,
             kind: Kind::Tool {
@@ -483,8 +500,111 @@ impl State {
                 tool,
                 detail: clean(detail, 80),
                 key,
+                audit,
             },
         });
+    }
+
+    /// A path as the audit trail shows it. See [`tidy_path`].
+    fn path(&self, path: &str) -> String {
+        tidy_path(path.trim(), &self.cwd, &self.home)
+    }
+
+    /// Audit of a shell call: the files of a patch applied through the
+    /// shell, otherwise the command line.
+    fn shell_audit(&self, cmd: &[&str]) -> Audit {
+        let text = shell_text(cmd);
+        let patch = match cmd {
+            ["apply_patch", patch, ..] => Some(*patch),
+            _ if text.trim_start().starts_with("apply_patch") => Some(text.as_str()),
+            _ => None,
+        };
+        match patch {
+            Some(p) => self.patch_audit(p),
+            None => Audit::new(Access::Execute, [text]),
+        }
+    }
+
+    fn patch_audit(&self, patch: &str) -> Audit {
+        Audit::new(
+            Access::Write,
+            patch_paths(patch).into_iter().map(|p| self.path(p)),
+        )
+    }
+
+    /// Audit of a function call, by its name and arguments. With
+    /// [`State::item_audit`] and the call sites in [`State::item`], this is
+    /// where Codex tool names become a tool-neutral [`Access`]; a name not
+    /// handled is `Other`.
+    fn call_audit(&self, name: &str, args: &Value) -> Audit {
+        match name {
+            "shell" | "container.exec" | "local_shell" | "shell_command" | "exec_command" => {
+                let cmd = [&args["command"], &args["cmd"]]
+                    .into_iter()
+                    .find(|v| !v.is_null());
+                match cmd {
+                    Some(Value::String(s)) => self.shell_audit(&[s.as_str()]),
+                    Some(v @ Value::Array(_)) => self.shell_audit(&strings(v)),
+                    _ => Audit::default(),
+                }
+            }
+            "apply_patch" => match args["input"].as_str().or(args["patch"].as_str()) {
+                Some(p) => self.patch_audit(p),
+                None => Audit::default(),
+            },
+            "view_image" => match args["path"].as_str() {
+                Some(p) => Audit::new(Access::Read, [self.path(p)]),
+                None => Audit::default(),
+            },
+            _ => Audit::default(),
+        }
+    }
+
+    /// Audit of a completed item (see [`effect`] for the same items' names).
+    fn item_audit(&self, ty: &str, it: &Value) -> Audit {
+        let s = |k: &str| it[k].as_str().unwrap_or("");
+        match ty {
+            "CommandExecution" => {
+                let parsed = it["parsed_cmd"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let kind = |c: &Value| c["type"].as_str().unwrap_or("").to_string();
+                let reads = !parsed.is_empty()
+                    && parsed
+                        .iter()
+                        .all(|c| matches!(kind(c).as_str(), "read" | "search" | "list_files"));
+                if reads {
+                    // A search or listing with no path covers the working
+                    // directory.
+                    let paths = parsed.iter().map(|c| {
+                        let p = c["path"].as_str().or(c["name"].as_str());
+                        p.map_or_else(|| ".".to_string(), |p| self.path(p))
+                    });
+                    Audit::new(Access::Read, paths)
+                } else {
+                    let cmd = match &it["command"] {
+                        Value::String(c) => c.clone(),
+                        c => shell_text(&strings(c)),
+                    };
+                    Audit::new(Access::Execute, [cmd])
+                }
+            }
+            "FileChange" => {
+                let files = it["changes"].as_object();
+                Audit::new(
+                    Access::Write,
+                    files
+                        .into_iter()
+                        .flat_map(|m| m.keys())
+                        .map(|p| self.path(p)),
+                )
+            }
+            "WebSearch" => search_audit(s("query")),
+            "Extension" if it["kind"] == "web.search" => search_audit(s("query")),
+            "ImageView" => Audit::new(Access::Read, [self.path(s("path"))]),
+            _ => Audit::default(),
+        }
     }
 
     fn error(&self, out: &mut Vec<Event>) {
@@ -554,6 +674,7 @@ impl State {
                     tool,
                     &detail,
                     str_hash64(&[&full, &input]),
+                    self.call_audit(name, &args),
                 );
             }
             "custom_tool_call" => {
@@ -574,20 +695,31 @@ impl State {
                     self.open_exec = Some(call_id);
                     return;
                 }
-                let (tool, detail) = if name == "apply_patch" {
-                    ("apply_patch".to_string(), patch_files(input))
+                let (tool, detail, audit) = if name == "apply_patch" {
+                    (
+                        "apply_patch".to_string(),
+                        patch_files(input),
+                        self.patch_audit(input),
+                    )
                 } else {
-                    (name.to_string(), clean(input, 80))
+                    (name.to_string(), clean(input, 80), Audit::default())
                 };
                 self.shown.insert(call_id);
-                self.tool(out, self.last_ts, tool, &detail, key);
+                self.tool(out, self.last_ts, tool, &detail, key, audit);
             }
             "local_shell_call" => {
                 let cmd = strings(&p["action"]["command"]);
                 let (tool, detail) = shell_tool(&cmd);
                 self.shown.insert(call_id);
                 let key = str_hash64(&["shell", &p["action"]["command"].to_string()]);
-                self.tool(out, self.last_ts, tool, &detail, key);
+                self.tool(
+                    out,
+                    self.last_ts,
+                    tool,
+                    &detail,
+                    key,
+                    self.shell_audit(&cmd),
+                );
             }
             "web_search_call" => {
                 let a = &p["action"];
@@ -595,12 +727,19 @@ impl State {
                     .as_str()
                     .or(a["queries"][0].as_str())
                     .unwrap_or("");
+                // Opening a page is a fetch of its URL; anything else is a
+                // search.
+                let audit = match a["url"].as_str() {
+                    Some(url) => Audit::new(Access::Network, [url]),
+                    None => search_audit(q),
+                };
                 self.tool(
                     out,
                     self.last_ts,
                     "web_search".into(),
                     q,
                     str_hash64(&["web_search", &a.to_string()]),
+                    audit,
                 );
             }
             "function_call_output" | "custom_tool_call_output" => {
@@ -610,7 +749,10 @@ impl State {
                         self.open_exec = None;
                     }
                     if !call.effects {
-                        self.tool(out, call.ts, "exec".into(), &call.detail, call.key);
+                        // A script that ran with no visible effect: its
+                        // first line stands for it.
+                        let audit = Audit::new(Access::Execute, [&call.detail]);
+                        self.tool(out, call.ts, "exec".into(), &call.detail, call.key, audit);
                     }
                     if text.starts_with("Script failed") {
                         self.error(out);
@@ -729,6 +871,7 @@ impl State {
                 tool.clone(),
                 &detail,
                 item_key(&tool, item),
+                self.item_audit(ty, item),
             );
         }
         if failed {
@@ -905,16 +1048,28 @@ fn shell_tool(cmd: &[&str]) -> (String, String) {
 }
 
 /// Files named in an `apply_patch` body.
-fn patch_files(patch: &str) -> String {
-    let files: Vec<&str> = patch
+fn patch_paths(patch: &str) -> Vec<&str> {
+    patch
         .lines()
         .filter_map(|l| {
             ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
                 .iter()
                 .find_map(|p| l.strip_prefix(p))
         })
-        .collect();
-    file_list(&files)
+        .collect()
+}
+
+/// The same files as a display detail.
+fn patch_files(patch: &str) -> String {
+    file_list(&patch_paths(patch))
+}
+
+/// Audit of a web search: network use with the query as its target.
+fn search_audit(query: &str) -> Audit {
+    match query.trim() {
+        "" => Audit::default(),
+        q => Audit::new(Access::Network, [format!("search: {q}")]),
+    }
 }
 
 /// `lib.rs`, or `lib.rs +2` for three files.
@@ -1680,6 +1835,119 @@ mod tests {
         assert_eq!(tools[0].1, tools[2].1);
         assert_eq!(tools[3].1, tools[4].1);
         assert_ne!(tools[3].1, tools[5].1);
+    }
+
+    /// `kind target|target` of every tool call, in order.
+    fn audits(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Kind::Tool { audit, .. } => Some(
+                    format!("{} {}", audit.access().name(), audit.targets().join("|"))
+                        .trim_end()
+                        .to_string(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn classifies_tool_calls_for_the_audit_trail() {
+        let s = Scratch::new("audit");
+        s.lines(
+            ROOT_FILE,
+            &[
+                // The session's working directory is /work/proj.
+                meta("t-root", ""),
+                env(1, "response_item", r#"{"type":"function_call","name":"shell","call_id":"a","arguments":"{\"command\":[\"bash\",\"-lc\",\"cargo build\"]}"}"#),
+                env(1, "response_item", r#"{"type":"function_call","name":"shell_command","call_id":"b","arguments":"{\"command\":\"ls -la\"}"}"#),
+                env(1, "response_item", r#"{"type":"function_call","name":"exec_command","call_id":"c","arguments":"{\"cmd\":\"make\"}"}"#),
+                env(1, "response_item", r#"{"type":"function_call","name":"shell","call_id":"d","arguments":"{\"command\":[\"apply_patch\",\"*** Begin Patch\\n*** Update File: /work/proj/src/m.rs\\n+PRIVATE\\n*** Add File: n.rs\\n*** End Patch\"]}"}"#),
+                env(2, "response_item", r#"{"type":"custom_tool_call","name":"apply_patch","call_id":"e","input":"*** Begin Patch\n*** Delete File: old.rs\n*** End Patch"}"#),
+                env(2, "response_item", r#"{"type":"local_shell_call","call_id":"f","status":"completed","action":{"type":"exec","command":["git","status"]}}"#),
+                env(3, "response_item", r#"{"type":"web_search_call","status":"completed","action":{"type":"search","query":"ratatui"}}"#),
+                env(3, "response_item", r#"{"type":"web_search_call","status":"completed","action":{"type":"open_page","url":"https://example.org/doc?key=PRIVATE"}}"#),
+                item(4, r#"{"type":"CommandExecution","id":"i1","command":["zsh","-lc","sed -n 1,5p src/lib.rs"],"parsed_cmd":[{"type":"read","cmd":"sed","name":"lib.rs","path":"/work/proj/src/lib.rs"}],"status":"completed","exit_code":0}"#),
+                item(4, r#"{"type":"CommandExecution","id":"i2","command":["zsh","-lc","rg main"],"parsed_cmd":[{"type":"search","cmd":"rg main","query":"main"}],"status":"completed","exit_code":0}"#),
+                item(4, r#"{"type":"CommandExecution","id":"i3","command":["zsh","-lc","cat a.rs && cargo test"],"parsed_cmd":[{"type":"read","path":"a.rs"},{"type":"unknown","cmd":"cargo test"}],"status":"completed","exit_code":0}"#),
+                item(5, r#"{"type":"FileChange","id":"i4","changes":{"/work/proj/src/a.rs":{"type":"update","diff":"PRIVATE"},"/tmp/b.rs":{"type":"add"}},"status":"completed"}"#),
+                item(5, r#"{"type":"WebSearch","id":"i5","query":"tokio select"}"#),
+                item(5, r#"{"type":"Extension","id":"i6","kind":"web.search","query":"serde"}"#),
+                item(5, r#"{"type":"ImageView","id":"i7","path":"/work/proj/shot.png"}"#),
+                // A code-mode script with no visible effect stands for itself.
+                env(6, "response_item", r#"{"type":"custom_tool_call","name":"exec","call_id":"g","input":"\n  text('hi');\nmore();"}"#),
+                env(7, "response_item", r#"{"type":"custom_tool_call_output","call_id":"g","output":"Script completed"}"#),
+            ],
+        );
+        let events = CodexSource::open(&s.path(ROOT_FILE)).poll();
+        assert_eq!(
+            audits(&events),
+            vec![
+                "execute cargo build",
+                "execute ls -la",
+                "execute make",
+                "write src/m.rs|n.rs",
+                "write old.rs",
+                "execute git status",
+                "network search: ratatui",
+                "network https://example.org/doc",
+                "read src/lib.rs",
+                "read .",
+                "execute cat a.rs && cargo test",
+                "write /tmp/b.rs|src/a.rs",
+                "network search: tokio select",
+                "network search: serde",
+                "read shot.png",
+                "execute text('hi');",
+            ]
+        );
+        // Only targets are kept: no patch body, no diff.
+        assert!(!audits(&events).join(" ").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn unknown_tools_and_malformed_input_are_other() {
+        let s = Scratch::new("audit-other");
+        let long = "x".repeat(5_000);
+        s.lines(
+            ROOT_FILE,
+            &[
+                meta("t-root", ""),
+                // Not tools this adapter classifies, whatever their arguments.
+                env(1, "response_item", r#"{"type":"function_call","name":"update_plan","call_id":"a","arguments":"{\"command\":\"ls\"}"}"#),
+                env(1, "response_item", r#"{"type":"function_call","name":"read","namespace":"mcp__files","call_id":"b","arguments":"{\"path\":\"/etc/hosts\"}"}"#),
+                env(1, "response_item", r#"{"type":"custom_tool_call","name":"future_tool","call_id":"c","input":"rm -rf /"}"#),
+                item(1, r#"{"type":"McpToolCall","id":"i1","server":"files","tool":"write","arguments":{"path":"/etc/hosts"}}"#),
+                // Known tools whose input is not what is expected.
+                env(2, "response_item", r#"{"type":"function_call","name":"shell","call_id":"d","arguments":"not json"}"#),
+                env(2, "response_item", r#"{"type":"function_call","name":"shell","call_id":"e","arguments":"{\"command\":7}"}"#),
+                env(2, "response_item", r#"{"type":"function_call","call_id":"f"}"#),
+                env(2, "response_item", r#"{"type":"custom_tool_call","name":"apply_patch","call_id":"g","input":"no files named"}"#),
+                env(2, "response_item", r#"{"type":"web_search_call","action":null}"#),
+                item(2, r#"{"type":"FileChange","id":"i2","changes":"oops"}"#),
+                item(2, r#"{"type":"ImageView","id":"i3"}"#),
+                // A huge command is cut, not dropped.
+                item(3, &format!(r#"{{"type":"CommandExecution","id":"i4","command":["zsh","-lc","echo {long}"],"parsed_cmd":[]}}"#)),
+            ],
+        );
+        s.append(ROOT_FILE, "{\"timestamp\":\"2026-01-01T00:00:09.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"argu\n");
+        let events = CodexSource::open(&s.path(ROOT_FILE)).poll();
+        let got = audits(&events);
+        assert_eq!(got.len(), 12, "{got:?}");
+        // An audit with no target says nothing, so it is `other` or empty.
+        for a in &got[..11] {
+            assert!(
+                matches!(a.as_str(), "other" | "write" | "read" | "execute"),
+                "{got:?}"
+            );
+        }
+        assert!(got[..4].iter().all(|a| a == "other"), "{got:?}");
+        assert!(got[11].starts_with("execute echo xxx"));
+        assert_eq!(
+            got[11].chars().count(),
+            "execute ".len() + Audit::TARGET_MAX
+        );
     }
 
     #[test]

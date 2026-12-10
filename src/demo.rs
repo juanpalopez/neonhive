@@ -1,7 +1,7 @@
 //! Synthetic source: an endless, scripted agent swarm. Needs no agent tool
 //! installed, so it doubles as a showcase and as a second `Source` adapter.
 
-use crate::event::{Event, Kind, Source, Tokens, ROOT};
+use crate::event::{Access, Audit, Event, Kind, Source, Tokens, ROOT};
 use crate::util::{hash, now_ms, str_hash64};
 
 const TYPES: [&str; 6] = [
@@ -24,15 +24,33 @@ const LABELS: [&str; 10] = [
     "Benchmark hot path",
     "Write migration plan",
 ];
-const TOOLS: [(&str, &str); 8] = [
-    ("Bash", "cargo test --workspace"),
-    ("Read", "scheduler.rs"),
-    ("Grep", "fn handle_.*request"),
-    ("Edit", "retry.rs"),
-    ("Bash", "git diff --stat"),
-    ("WebSearch", "token bucket vs leaky bucket"),
-    ("Read", "Cargo.toml"),
-    ("Write", "plan.md"),
+/// Tool, display detail, and what the call did: its audit kind and target.
+/// This adapter classifies its own calls, as every adapter does.
+type Call = (&'static str, &'static str, Access, &'static str);
+const TOOLS: [Call; 8] = [
+    (
+        "Bash",
+        "cargo test --workspace",
+        Access::Execute,
+        "cargo test --workspace",
+    ),
+    ("Read", "scheduler.rs", Access::Read, "src/scheduler.rs"),
+    ("Grep", "fn handle_.*request", Access::Read, "src"),
+    ("Edit", "retry.rs", Access::Write, "src/retry.rs"),
+    (
+        "Bash",
+        "git diff --stat",
+        Access::Execute,
+        "git diff --stat",
+    ),
+    (
+        "WebSearch",
+        "token bucket vs leaky bucket",
+        Access::Network,
+        "search: token bucket vs leaky bucket",
+    ),
+    ("Read", "Cargo.toml", Access::Read, "Cargo.toml"),
+    ("Write", "plan.md", Access::Write, "docs/plan.md"),
 ];
 const TEXTS: [&str; 5] = [
     "Found the root cause: lock held across await.",
@@ -46,7 +64,12 @@ const TEXTS: [&str; 5] = [
 /// like it is looping itself.
 const ROOT_READS: [&str; 3] = ["checkout.test.ts", "checkout.ts", "cart.ts"];
 /// The call a looping demo agent repeats.
-const LOOP_CALL: (&str, &str) = ("Bash", "npm test -- checkout.test.ts");
+const LOOP_CALL: Call = (
+    "Bash",
+    "npm test -- checkout.test.ts",
+    Access::Execute,
+    "npm test -- checkout.test.ts",
+);
 /// Every this many spawns, one agent gets stuck repeating `LOOP_CALL`, so the
 /// health flags show up in `--demo`. Chosen by spawn count, not by `rand`, so
 /// the rest of the script is unchanged.
@@ -180,11 +203,12 @@ impl DemoSource {
                     tool: "Read".into(),
                     detail: detail.into(),
                     key: self.fresh_key("Read", detail),
+                    audit: Audit::new(Access::Read, [format!("src/{detail}")]),
                 }
             }
             _ => {
                 let pick = TOOLS[self.rand(TOOLS.len() as u32) as usize];
-                let (tool, detail) = if looper { LOOP_CALL } else { pick };
+                let (tool, detail, access, target) = if looper { LOOP_CALL } else { pick };
                 // The looper repeats one exact call. Every other call stands
                 // for a real one with its own full input, even when two share
                 // a display detail, so none of them repeats.
@@ -198,6 +222,7 @@ impl DemoSource {
                     tool: tool.into(),
                     detail: detail.into(),
                     key,
+                    audit: Audit::new(access, [target]),
                 }
             }
         }

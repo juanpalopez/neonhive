@@ -1,12 +1,16 @@
 //! Session report: a static summary of a [`World`] as Markdown or JSON.
 //!
 //! Both renderers are pure. They read only what the world keeps: labels, tool
-//! names, counts, timestamps, costs and health flags. Prompts, messages and
-//! tool details are never included, so a report is safer to share than a
-//! transcript. It can still name files or tasks through labels, so it should
-//! be read before sharing.
+//! names, counts, timestamps, costs, health flags and the audit trail.
+//! Prompts, messages, agent output and tool results are never included, so a
+//! report is safer to share than a transcript. It is not safe to share
+//! unread: the audit trail lists the commands the agents ran, the paths they
+//! read and wrote and the URLs they fetched, each cut to
+//! [`Audit::TARGET_MAX`] chars, and a command line can hold a secret or
+//! private text. Labels can name files or tasks too. [`markdown_with`] and
+//! [`json_with`] leave the trail out on request (`neonhive report --no-audit`).
 
-use crate::event::{Event, Tokens, ROOT};
+use crate::event::{Access, Audit, Event, Tokens, ROOT};
 use crate::health::Health;
 use crate::state::{Agent, Status, World};
 use crate::util::{clean, fmt_date, fmt_dur, fmt_tokens, fmt_usd};
@@ -21,6 +25,9 @@ const MD_LABEL: usize = 60;
 /// Longest label in JSON. The world keeps labels at this length, so JSON
 /// carries them as kept; scripts get the most it can give.
 const JSON_LABEL: usize = 80;
+/// Most audit entries of one kind listed per agent in Markdown, most recent
+/// first. JSON carries every entry the world kept (`state::AUDIT_CAP`).
+const MD_AUDIT: usize = 10;
 
 /// Fold a whole transcript into `world`, the way `neonhive watch --once`
 /// does: every event, then one health check at the session's own clock (its
@@ -202,7 +209,94 @@ fn esc(s: &str) -> String {
     out
 }
 
+/// Heading of an audit kind in Markdown. `Other` is never listed.
+fn access_title(access: Access) -> &'static str {
+    match access {
+        Access::Read => "Files read",
+        Access::Write => "Files written",
+        Access::Execute => "Commands run",
+        Access::Network => "Network",
+        Access::Other => "Other",
+    }
+}
+
+/// Tool calls by audit kind over all agents, indexed by [`Access::index`].
+fn audit_calls(w: &World) -> [u64; 5] {
+    let mut calls = [0u64; 5];
+    for a in w.agents.values() {
+        for access in Access::LISTED.into_iter().chain([Access::Other]) {
+            let n = &mut calls[access.index()];
+            *n = n.saturating_add(a.audit.calls(access));
+        }
+    }
+    calls
+}
+
+fn calls_json(calls: impl Fn(Access) -> u64) -> Value {
+    json!({
+        "read": calls(Access::Read),
+        "write": calls(Access::Write),
+        "execute": calls(Access::Execute),
+        "network": calls(Access::Network),
+        "other": calls(Access::Other),
+    })
+}
+
+/// The audit trail section: per agent, what it ran, read, wrote and fetched.
+fn audit_markdown(rows: &[(&Agent, usize)], o: &mut String) {
+    o.push_str("\n## Audit trail\n\n");
+    if rows.iter().all(|(a, _)| a.audit.is_empty()) {
+        o.push_str("No commands, file access or network use recorded.\n");
+        return;
+    }
+    o.push_str(&format!(
+        "Commands, paths and URLs as the agents issued them, each cut to {} characters. \
+         A command can contain a secret: read this section before sharing the report, \
+         or leave it out with `--no-audit`.\n",
+        Audit::TARGET_MAX
+    ));
+    for (a, _) in rows.iter().filter(|(a, _)| !a.audit.is_empty()) {
+        o.push_str(&format!(
+            "\n### {} ({})\n\n",
+            esc(&name(a)),
+            esc(&a.agent_type)
+        ));
+        for access in Access::LISTED {
+            let kept = a.audit.of(access).count();
+            if kept == 0 {
+                continue;
+            }
+            o.push_str(&format!(
+                "- **{}** ({})\n",
+                access_title(access),
+                plural(a.audit.calls(access) as usize, "call", "calls")
+            ));
+            for e in a.audit.of(access).take(MD_AUDIT) {
+                let times = match e.count {
+                    1 => String::new(),
+                    n => format!(" ({n} times)"),
+                };
+                o.push_str(&format!("  - {}{times}\n", esc(&e.target)));
+            }
+            if kept > MD_AUDIT {
+                o.push_str(&format!("  - … and {} more\n", kept - MD_AUDIT));
+            }
+        }
+        if a.audit.dropped > 0 {
+            o.push_str(&format!(
+                "- {} not kept (only the most recent are)\n",
+                plural(a.audit.dropped as usize, "older entry", "older entries")
+            ));
+        }
+    }
+}
+
 pub fn markdown(w: &World) -> String {
+    markdown_with(w, true)
+}
+
+/// [`markdown`], with the audit trail section only when `audit` is set.
+pub fn markdown_with(w: &World, audit: bool) -> String {
     let rows = tree(w);
     let t = total(w);
     let mut o = String::new();
@@ -334,6 +428,9 @@ pub fn markdown(w: &World) -> String {
             esc(&reason)
         ));
     }
+    if audit {
+        audit_markdown(&rows, &mut o);
+    }
     o
 }
 
@@ -351,11 +448,16 @@ fn tokens_json(t: &Tokens, shown: u64) -> Value {
 }
 
 pub fn json(w: &World) -> String {
+    json_with(w, true)
+}
+
+/// [`json`], with the `audit` fields only when `audit` is set.
+pub fn json_with(w: &World, audit: bool) -> String {
     let rows = tree(w);
     let agents: Vec<Value> = rows
         .iter()
         .map(|(a, depth)| {
-            json!({
+            let mut agent = json!({
                 "id": a.id,
                 "parent": a.parent,
                 "depth": depth,
@@ -370,7 +472,27 @@ pub fn json(w: &World) -> String {
                 "models": a.by_model.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
                 "tool_calls": a.tools,
                 "errors": a.errors,
-            })
+            });
+            if audit {
+                let entries: Vec<Value> = Access::LISTED
+                    .into_iter()
+                    .flat_map(|access| a.audit.of(access))
+                    .map(|e| {
+                        json!({
+                            "kind": e.access.name(),
+                            "target": e.target,
+                            "count": e.count,
+                            "last_ms": e.last_ts,
+                        })
+                    })
+                    .collect();
+                agent["audit"] = json!({
+                    "calls": calls_json(|access| a.audit.calls(access)),
+                    "entries": entries,
+                    "dropped": a.audit.dropped,
+                });
+            }
+            agent
         })
         .collect();
     let top: Vec<Value> = tools(w)
@@ -402,7 +524,7 @@ pub fn json(w: &World) -> String {
         })
         .collect();
     let c = session_cost(w);
-    let doc = json!({
+    let mut doc = json!({
         "schema": SCHEMA,
         "title": name_max(&w.agents[ROOT], JSON_LABEL),
         "start_ms": start_ms(w),
@@ -421,6 +543,10 @@ pub fn json(w: &World) -> String {
         "tools": top,
         "failures": failed,
     });
+    if audit {
+        let calls = audit_calls(w);
+        doc["audit"] = json!({ "calls": calls_json(|access| calls[access.index()]) });
+    }
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
@@ -446,7 +572,126 @@ mod tests {
             tool: name.into(),
             detail: "SECRET-DETAIL".into(),
             key: 0,
+            audit: Audit::default(),
         }
+    }
+    fn audited(agent: &str, access: Access, target: &str) -> Kind {
+        Kind::Tool {
+            agent: agent.into(),
+            tool: "T".into(),
+            detail: "SECRET-DETAIL".into(),
+            key: 0,
+            audit: Audit::new(access, [target]),
+        }
+    }
+
+    /// A session where the root ran, read, wrote and fetched, and one
+    /// subagent did nothing auditable.
+    fn audited_world() -> World {
+        let mut w = World::new("proj");
+        let events = vec![
+            ev(1_000, spawn("a1", ROOT, "explorer", "Map code")),
+            ev(2_000, audited(ROOT, Access::Execute, "cargo test | tail")),
+            ev(2_100, audited(ROOT, Access::Execute, "cargo test | tail")),
+            ev(2_200, audited(ROOT, Access::Read, "src/a_b.rs")),
+            ev(2_300, audited(ROOT, Access::Write, "src/out.rs")),
+            ev(
+                2_400,
+                audited(ROOT, Access::Network, "https://example.org/x"),
+            ),
+            ev(2_500, tool("a1", "Mystery")),
+        ];
+        load(&mut w, &events);
+        w
+    }
+
+    #[test]
+    fn markdown_lists_the_audit_trail_per_agent() {
+        let md = markdown(&audited_world());
+        let section = md.split("## Audit trail").nth(1).expect("audit section");
+        for part in [
+            "### proj (main)",
+            "- **Commands run** (2 calls)\n  - cargo test \\| tail (2 times)\n",
+            "- **Files read** (1 call)\n  - src/a\\_b.rs\n",
+            "- **Files written** (1 call)\n  - src/out.rs\n",
+            "- **Network** (1 call)\n  - https://example.org/x\n",
+            "--no-audit",
+        ] {
+            assert!(section.contains(part), "missing {part:?} in:\n{section}");
+        }
+        // An agent with nothing to list gets no heading; details never leak.
+        assert!(!section.contains("Map code"), "{section}");
+        assert!(!md.contains("SECRET"), "{md}");
+        // Without the trail the rest of the report is unchanged.
+        let plain = markdown_with(&audited_world(), false);
+        assert!(!plain.contains("Audit trail") && !plain.contains("cargo test"));
+        assert_eq!(plain, md.split("\n## Audit trail").next().unwrap());
+    }
+
+    #[test]
+    fn markdown_audit_is_capped_per_kind_and_says_so() {
+        let mut w = World::new("proj");
+        let n = crate::state::AUDIT_CAP + 5;
+        let events: Vec<Event> = (0..n)
+            .map(|i| {
+                ev(
+                    i as i64 + 1,
+                    audited(ROOT, Access::Read, &format!("f{i}.rs")),
+                )
+            })
+            .collect();
+        load(&mut w, &events);
+        let md = markdown(&w);
+        assert_eq!(md.matches("\n  - f").count(), MD_AUDIT);
+        assert!(md.contains(&format!("  - f{}.rs\n", n - 1)), "newest first");
+        assert!(md.contains(&format!("({n} calls)")), "{md}");
+        assert!(md.contains("  - … and 190 more\n"), "{md}");
+        assert!(md.contains("- 5 older entries not kept"), "{md}");
+        assert!(markdown(&World::new("p")).contains("No commands, file access"));
+    }
+
+    #[test]
+    fn json_carries_the_audit_trail() {
+        let w = audited_world();
+        let v: Value = serde_json::from_str(&json(&w)).unwrap();
+        assert_eq!(v["schema"], 1, "additive: the layout version stays");
+        assert_eq!(
+            v["audit"]["calls"],
+            json!({"read": 1, "write": 1, "execute": 2, "network": 1, "other": 1})
+        );
+        let root = &v["agents"][0]["audit"];
+        assert_eq!(root["calls"]["execute"], 2);
+        assert_eq!(root["dropped"], 0);
+        let entries: Vec<_> = root["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap(),
+                    e["target"].as_str().unwrap(),
+                    e["count"].as_u64().unwrap(),
+                    e["last_ms"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("read", "src/a_b.rs", 1, 2_200),
+                ("write", "src/out.rs", 1, 2_300),
+                ("execute", "cargo test | tail", 2, 2_100),
+                ("network", "https://example.org/x", 1, 2_400),
+            ]
+        );
+        let sub = &v["agents"][1]["audit"];
+        assert_eq!(sub["calls"]["other"], 1);
+        assert_eq!(sub["entries"], json!([]));
+        assert!(!json(&w).contains("SECRET"));
+        // Without the trail no audit key is written at all.
+        let plain: Value = serde_json::from_str(&json_with(&w, false)).unwrap();
+        assert!(plain["audit"].is_null() && plain["agents"][0]["audit"].is_null());
+        assert_eq!(plain["agents"][0]["tool_calls"], 5);
     }
 
     fn world() -> World {
@@ -744,6 +989,7 @@ mod tests {
                     tool: name.into(),
                     detail: "SECRET-DETAIL".into(),
                     key,
+                    audit: Default::default(),
                 },
             )
         };
@@ -843,6 +1089,7 @@ mod tests {
             [
                 "agent_count",
                 "agents",
+                "audit",
                 "cost",
                 "duration_ms",
                 "errors",
@@ -859,6 +1106,7 @@ mod tests {
         assert_eq!(
             keys(&v["agents"][0]),
             [
+                "audit",
                 "cost_usd",
                 "depth",
                 "duration_ms",
@@ -876,5 +1124,10 @@ mod tests {
             ]
         );
         assert_eq!(keys(&v["cost"]), ["lower_bound", "unpriced_agents", "usd"]);
+        assert_eq!(keys(&v["audit"]), ["calls"]);
+        assert_eq!(
+            keys(&v["agents"][0]["audit"]),
+            ["calls", "dropped", "entries"]
+        );
     }
 }

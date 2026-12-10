@@ -5,7 +5,7 @@ use crate::app::{
     SIDE_MIN_TERM_W, STREAM_MIN_H,
 };
 use crate::caption::{self, Tone};
-use crate::event::ROOT;
+use crate::event::{Access, ROOT};
 use crate::fx::{self, Rgb};
 use crate::state::{Agent, LogKind, PacketKind, Status, World};
 use crate::util::{
@@ -914,7 +914,76 @@ fn inspector_rows(area: Rect, app: &App) -> Vec<Line<'static>> {
             Span::styled(clean(t, width.saturating_sub(3)), fg(fx::TEXT.scale(0.8))),
         ]));
     }
+    lines.push(rule("AUDIT"));
+    lines.extend(audit_lines(a, width, full));
     lines.iter().flat_map(|l| wrap_line(l, width)).collect()
+}
+
+/// Audit entries the inspector lists at normal size; full size lists all.
+const AUDIT_ROWS: usize = 6;
+
+/// Mark, word and colour of an audit kind. The counts line shows the words
+/// in the colours, so it doubles as the legend for the marks.
+fn audit_style(access: Access) -> (&'static str, &'static str, Rgb) {
+    match access {
+        Access::Read => ("R", "read", fx::CYAN),
+        Access::Write => ("W", "write", fx::YELLOW),
+        Access::Execute => ("$", "run", fx::GREEN),
+        Access::Network => ("@", "net", fx::MAGENTA),
+        Access::Other => ("·", "other", fx::DIM),
+    }
+}
+
+/// The audit trail of one agent: call counts per kind, then what it read,
+/// wrote, ran and fetched, most recent first. Normal size: the last
+/// [`AUDIT_ROWS`], one line each (a path keeps its tail, a command or URL
+/// its head). Full size: every entry kept, whole.
+fn audit_lines(a: &Agent, width: usize, full: bool) -> Vec<Line<'static>> {
+    let trail = &a.audit;
+    let mut counts = Vec::new();
+    for (i, access) in Access::LISTED.into_iter().enumerate() {
+        // Each word in its kind's colour, the one its entries are marked in.
+        // Four short counts fit the 36 cells of the default inspector.
+        let (_, word, color) = audit_style(access);
+        let gap = if i == 0 { "" } else { "  " };
+        counts.push(Span::styled(format!("{gap}{word}"), fg(color)));
+        let n = fmt_tokens(trail.calls(access));
+        counts.push(Span::styled(format!(" {n}"), fg(fx::TEXT)));
+    }
+    let mut lines = vec![Line::from(counts)];
+    let shown = if full { usize::MAX } else { AUDIT_ROWS };
+    for e in trail.recent().take(shown) {
+        let (mark, _, color) = audit_style(e.access);
+        let times = match e.count {
+            1 => String::new(),
+            n => format!(" ×{}", fmt_tokens(n)),
+        };
+        // Targets are stored one cell per char (`Audit::new` cleans them).
+        let room = width.saturating_sub(2 + times.chars().count());
+        let is_path = matches!(e.access, Access::Read | Access::Write);
+        let target = if full || e.target.chars().count() <= room {
+            e.target.clone()
+        } else if is_path {
+            format!("…{}", tail_fit(&e.target, room.saturating_sub(1)))
+        } else {
+            clean(&e.target, room)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("{mark} "), fg(color)),
+            Span::styled(target, fg(fx::TEXT.scale(0.8))),
+            Span::styled(times, fg(fx::DIM)),
+        ]));
+    }
+    let hidden = trail.recent().count().saturating_sub(shown);
+    if hidden > 0 {
+        let more = format!("+{hidden} more · focus here, z for all");
+        lines.push(Line::from(Span::styled(more, fg(fx::DIM))));
+    }
+    if full && trail.dropped > 0 {
+        let gone = format!("{} older entries not kept", fmt_tokens(trail.dropped));
+        lines.push(Line::from(Span::styled(gone, fg(fx::DIM))));
+    }
+    lines
 }
 
 /// Word-wraps a styled line to `width` display cells. Breaks at the last
@@ -1331,6 +1400,70 @@ mod tests {
     }
 
     #[test]
+    fn inspector_lists_the_audit_trail() {
+        use crate::event::Audit;
+        let mut app = App::new(Box::new(NoEvents), Mode::Replay, "audit", "audit");
+        let long = format!("/very/long/{}tail.rs", "dir/".repeat(20));
+        let calls = [
+            (Access::Execute, "cargo test".to_string()),
+            (Access::Read, long),
+            (Access::Write, "src/本.rs".to_string()),
+            (Access::Network, "https://example.org/a".to_string()),
+        ];
+        // More entries than the normal size lists, the cap passed too.
+        let many = (0..crate::state::AUDIT_CAP + 3).map(|i| (Access::Read, format!("f{i}.rs")));
+        for (i, (access, target)) in many.chain(calls).enumerate() {
+            let kind = Kind::Tool {
+                agent: ROOT.into(),
+                tool: "t".into(),
+                detail: String::new(),
+                key: i as u64,
+                audit: Audit::new(access, [target]),
+            };
+            apply(&mut app, 1_000 + i as i64, kind);
+        }
+        app.panes.focus = Panel::Inspector;
+        app.panes.maximised = true;
+        app.panes.inspect_scroll = usize::MAX;
+        // Full size, scrolled to the end: the oldest entry kept, and a note
+        // that older ones are gone.
+        let text = frame(&mut app, 100, 30);
+        for part in ["R f7.rs", "7 older entries not kept"] {
+            assert!(text.contains(part), "missing {part}: {text}");
+        }
+        assert!(!text.contains("f6.rs"), "{text}");
+        app.panes.inspect_scroll = 0;
+        for _ in 0..400 {
+            if frame(&mut app, 100, 30).contains("── AUDIT ──") {
+                break;
+            }
+            app.panes.inspect_scroll += 10;
+        }
+        assert!(app.panes.inspect_scroll < 4_000, "no AUDIT heading");
+        // Normal size: the newest few, one line each, and how many more.
+        app.panes.maximised = false;
+        app.panes.side_w = 40;
+        let rows: Vec<String> = audit_lines(&app.world.agents[ROOT], 36, false)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(rows.len(), 2 + AUDIT_ROWS, "{rows:?}");
+        assert_eq!(rows[0], "read 204  write 1  run 1  net 1");
+        assert_eq!(rows[1], "@ https://example.org/a");
+        assert_eq!(rows[2], "W src/·.rs");
+        assert!(rows[3].starts_with("R …") && rows[3].ends_with("dir/tail.rs"));
+        assert!(rows.iter().all(|r| r.chars().count() <= 36), "{rows:?}");
+        assert_eq!(rows[7], "+194 more · focus here, z for all");
+        // And at every size, in every pane state.
+        for k in 0..12 {
+            pane_state(&mut app, k);
+            for (w, h) in [(1, 1), (20, 6), (41, 12), (80, 24), (200, 60)] {
+                frame(&mut app, w, h);
+            }
+        }
+    }
+
+    #[test]
     fn never_panics_at_any_terminal_size() {
         let mut app = busy_app();
         app.help = true;
@@ -1415,6 +1548,7 @@ mod tests {
                     tool: "Read".into(),
                     detail: "src/main.rs".into(),
                     key: if calls > 1 { 7 } else { i as u64 + c },
+                    audit: Default::default(),
                 };
                 apply(&mut app, 1000 + i as i64, kind);
             }

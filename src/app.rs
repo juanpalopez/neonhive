@@ -1282,6 +1282,7 @@ mod tests {
             tool: "Bash".into(),
             detail: "ls".into(),
             key,
+            audit: Default::default(),
         };
         world.apply(&Event { ts, kind }, false);
     }
@@ -1740,6 +1741,7 @@ mod tests {
             tool: "Read".into(),
             detail: format!("f{n}"),
             key: n as u64,
+            audit: Default::default(),
         };
         let mut evs = vec![
             Event {

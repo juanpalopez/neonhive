@@ -98,6 +98,50 @@ fn the_last_line_counts_without_a_trailing_newline() {
 }
 
 #[test]
+fn report_lists_the_audit_trail_unless_told_not_to() {
+    let s = Scratch::new("audit");
+    // `HOME` is the scratch directory and the session runs in `HOME/proj`.
+    let home = s.0.display();
+    let calls = format!(
+        r#"{{"type":"assistant","cwd":"{home}/proj","timestamp":"2026-11-01T10:00:40.000Z","message":{{"id":"m2","content":[{{"type":"tool_use","id":"a","name":"Bash","input":{{"command":"cargo test"}}}},{{"type":"tool_use","id":"b","name":"Read","input":{{"file_path":"{home}/proj/src/lib.rs"}}}},{{"type":"tool_use","id":"c","name":"Write","input":{{"file_path":"{home}/notes.md","content":"FILE-BODY"}}}},{{"type":"tool_use","id":"d","name":"WebFetch","input":{{"url":"https://example.org/doc?key=TOKEN","prompt":"FETCH-PROMPT"}}}}]}}}}"#
+    );
+    let path = s.file("s.jsonl", format!("{}{calls}\n", session()).as_bytes());
+
+    let out = s.report(&path, &[]);
+    let md = String::from_utf8_lossy(&out.stdout);
+    for part in [
+        "## Audit trail",
+        "- **Commands run** (1 call)\n  - cargo test\n",
+        "- **Files read** (1 call)\n  - src/lib.rs\n",
+        "- **Files written** (1 call)\n  - ~/notes.md\n",
+        "- **Network** (1 call)\n  - https://example.org/doc\n",
+    ] {
+        assert!(md.contains(part), "missing {part:?} in:\n{md}");
+    }
+    for private in ["FILE-BODY", "FETCH-PROMPT", "TOKEN", &home.to_string()] {
+        assert!(!md.contains(private), "{private} in:\n{md}");
+    }
+
+    let v = json(&s.report(&path, &["--json"]));
+    assert_eq!(v["audit"]["calls"]["execute"], 1);
+    let entries = v["agents"][0]["audit"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0]["kind"], "read");
+    assert_eq!(entries[0]["target"], "src/lib.rs");
+
+    let out = s.report(&path, &["--no-audit"]);
+    let md = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && md.contains("## Health flags"),
+        "{md}"
+    );
+    assert!(!md.contains("Audit") && !md.contains("cargo test"), "{md}");
+    let v = json(&s.report(&path, &["--json", "--no-audit"]));
+    assert!(v["audit"].is_null() && v["agents"][0]["audit"].is_null());
+    assert_eq!(v["tool_calls"], 4);
+}
+
+#[test]
 fn prices_flag_changes_the_report_cost() {
     let s = Scratch::new("prices");
     let path = s.file("s.jsonl", session().as_bytes());
