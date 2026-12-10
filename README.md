@@ -123,11 +123,11 @@ To find out why a session went wrong, press `x` to jump to the next **error** an
 `X` to the previous one. An error is a failed tool call or a failed agent; each is
 its own stop. The view lands just after the error and pauses, the agent involved is
 selected so the inspector shows its prompt and last output (follow is switched off
-so it stays selected), and the event stream ends on the error line. The footer says
+so it stays selected), and the event stream is at the point of the error (a health line may follow the error line, and a search filter may hide it). The footer says
 which error this is (`error 2 of 5: tool error in builder`), or why nothing moved:
 the session has no errors, there is none further in that direction, or the session
 is live (press `r` to replay it first). Columns of the timeline that hold an error
-are red. Agents flagged as looping or stalled are not stops: a flag is an estimate,
+are red and drawn as `▓`, and the position head on one is `╋`. Agents flagged as looping or stalled are not stops: a flag is an estimate,
 not an event of the session, and an error streak is made of failed tool calls that
 are stops already.
 
