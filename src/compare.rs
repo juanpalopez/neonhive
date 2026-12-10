@@ -172,12 +172,25 @@ fn value_md(unit: Unit, v: Option<f64>) -> String {
 
 fn delta_md(unit: Unit, d: Option<f64>) -> String {
     let Some(d) = d else { return dash() };
-    let s = sign(d);
     match unit {
-        Unit::Count => format!("{s}{:.0}", d.abs()),
-        // The `~` of an estimate stays in front: ~+$1.50.
-        Unit::Usd => fmt_usd(d.abs()).replacen('~', &format!("~{s}"), 1),
-        Unit::Ms => format!("{s}{}", fmt_dur(d.abs() as i64)),
+        Unit::Count => format!("{}{:.0}", sign(d), d.abs()),
+        // The `~` of an estimate stays in front: ~+$1.50. The sign follows
+        // the rounded cents, so a difference under half a cent has none.
+        Unit::Usd => {
+            let body = fmt_usd(d.abs());
+            let s = if body.chars().all(|c| c == '0' || !c.is_ascii_digit()) {
+                ""
+            } else {
+                sign(d)
+            };
+            body.replacen('~', &format!("~{s}"), 1)
+        }
+        // Whole seconds, as printed: under one second has no sign.
+        Unit::Ms => {
+            let ms = d.abs() as i64;
+            let s = if ms < 1000 { "" } else { sign(d) };
+            format!("{s}{}", fmt_dur(ms))
+        }
         // A difference of two percentages is in percentage points.
         Unit::Rate => format!("{} pp", signed_tenths(d * 100.0)),
     }
@@ -249,7 +262,8 @@ pub fn markdown(a: &Summary, b: &Summary) -> String {
          is 0 and B is not, `-` when a value is unknown. Error rate is tool errors per \
          tool call, and its difference is in percentage points (pp). Tokens are input + \
          output + cache writes; cache reads are listed apart. Cost is an estimate from \
-         list prices.\n",
+         list prices. Cost and duration are rounded for display (cents, whole seconds); \
+         the JSON output carries the exact values.\n",
     );
     for (side, s) in [("A", a), ("B", b)] {
         if s.unpriced_agents > 0 {
@@ -271,8 +285,17 @@ pub fn markdown(a: &Summary, b: &Summary) -> String {
 /// A percentage in JSON, rounded to 2 decimals.
 fn percent_json(p: Percent) -> Value {
     match p {
-        Percent::Of(v) => json!((v * 100.0).round() / 100.0),
+        Percent::Of(v) => json!(no_negative_zero((v * 100.0).round() / 100.0)),
         Percent::ZeroBase | Percent::Unknown => Value::Null,
+    }
+}
+
+/// A rounded zero is `0.0`, never `-0.0`.
+fn no_negative_zero(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
     }
 }
 
@@ -281,7 +304,7 @@ fn number_json(unit: Unit, v: Option<f64>) -> Value {
         (_, None) => Value::Null,
         (Unit::Count | Unit::Ms, Some(v)) => json!(v as i64),
         // Dollars and rates: 6 decimals, like the report's dollars.
-        (Unit::Usd | Unit::Rate, v) => json!(usd_json(v)),
+        (Unit::Usd | Unit::Rate, v) => json!(usd_json(v).map(no_negative_zero)),
     }
 }
 
@@ -520,6 +543,55 @@ mod tests {
         assert_eq!(v["a"]["cost"]["usd"], 6.0);
         assert_eq!(v["a"]["cost"]["lower_bound"], false);
         assert_eq!(v["b"]["cost"]["unpriced_agents"], 0);
+    }
+
+    fn with(input: u64, length: i64) -> Spec {
+        Spec {
+            input,
+            output: 0,
+            length,
+            ..base()
+        }
+    }
+
+    #[test]
+    fn a_difference_that_rounds_to_zero_has_no_sign_in_markdown() {
+        let line = |a: &Spec, b: &Spec, label: &str| {
+            let md = markdown(&session("one", a), &session("two", b));
+            md.lines()
+                .find(|l| l.starts_with(&format!("| {label} |")))
+                .unwrap()
+                .to_string()
+        };
+        // $4 per million input tokens: 500 tokens are 0.2 cents.
+        let up = line(&with(1_000, 60_000), &with(1_500, 60_000), "Estimated cost");
+        assert_eq!(up, "| Estimated cost | ~$0.00 | ~$0.01 | ~$0.00 | +50.0% |");
+        let down = line(
+            &with(1_000_000, 60_000),
+            &with(999_999, 60_000),
+            "Estimated cost",
+        );
+        assert_eq!(down, "| Estimated cost | ~$4.00 | ~$4.00 | ~$0.00 | 0.0% |");
+        let dur = line(&with(1_000, 1_500), &with(1_000, 2_400), "Duration");
+        assert_eq!(dur, "| Duration | 00:01 | 00:02 | 00:00 | +60.0% |");
+        // A real difference keeps its sign.
+        let real = line(&with(1_000, 60_000), &with(1_000, 90_000), "Duration");
+        assert_eq!(real, "| Duration | 01:00 | 01:30 | +00:30 | +50.0% |");
+    }
+
+    #[test]
+    fn a_percent_that_rounds_to_zero_is_not_negative_zero_in_json() {
+        let v = parsed(
+            &session("one", &with(1_000_000, 60_000)),
+            &session("two", &with(999_999, 60_000)),
+        );
+        for key in ["tokens", "input_tokens", "cost_usd"] {
+            let p = v["metrics"][key]["percent"].as_f64().unwrap();
+            assert!(p == 0.0 && p.is_sign_positive(), "{key}: {p}");
+        }
+        let d = v["metrics"]["cost_usd"]["delta"].as_f64().unwrap();
+        assert!((d + 0.000004).abs() < 1e-12, "{d}");
+        assert!(serde_json::to_string(&v).unwrap().find("-0.0").is_none());
     }
 
     #[test]

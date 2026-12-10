@@ -1293,13 +1293,14 @@ mod tests {
                 assert!(e.contains(name.as_ref()), "{e}");
             }
         }
-        let e = compare_text(&good, &missing, true, &[])
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("no such session file") && e.contains("gone.jsonl"),
-            "{e}"
-        );
+        // Missing, as either argument.
+        for (a, b) in [(&good, &missing), (&missing, &good)] {
+            let e = compare_text(a, b, true, &[]).unwrap_err().to_string();
+            assert!(
+                e.contains("no such session file") && e.contains("gone.jsonl"),
+                "{e}"
+            );
+        }
         assert!(
             compare_text(&s.0, &good, false, &[]).is_err(),
             "a directory"
