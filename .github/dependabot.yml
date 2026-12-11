@@ -14,6 +14,12 @@ updates:
       # are grouped; minors and majors arrive as separate pull requests.
       cargo-patch:
         update-types: ["patch"]
+    ignore:
+      # ratatui 0.30.1 and later need Rust 1.88; rust-version here is 1.87, so
+      # the msrv check fails on them. Remove this entry when rust-version is
+      # raised to 1.88 or later.
+      - dependency-name: "ratatui"
+        versions: [">=0.30.1"]
 
   - package-ecosystem: github-actions
     directory: /
