@@ -1,6 +1,7 @@
 //! View model: playback clock, graph layout and animation state.
 
 use crate::event::{Event, Kind, Source, ROOT};
+use crate::gantt;
 use crate::state::{Fx, LogLine, PacketKind, Status, World};
 use crate::util::{clean, contains_ci, needle, now_ms};
 use std::collections::{HashMap, VecDeque};
@@ -189,6 +190,8 @@ pub struct App {
     /// Live mode may pause into a replay. Set for scripted sources (the
     /// demo); a real live session cannot be paused or stepped.
     pub pausable: bool,
+    /// The Gantt view, shown in place of the graph. See [`crate::gantt`].
+    pub gantt: gantt::GanttView,
     /// Events per timeline column, kept until the history grows or the
     /// number of columns changes: (events counted, counts).
     density: (usize, Vec<u32>),
@@ -253,6 +256,7 @@ impl App {
             panes: Panes::default(),
             captions: false,
             pausable: false,
+            gantt: gantt::GanttView::default(),
             density: (0, Vec::new()),
             errors: ErrorScan::new(),
             notice: None,
@@ -302,7 +306,12 @@ impl App {
 
     pub fn select(&mut self, delta: i32) {
         let n = self.world.order.len() as i32;
-        self.selected = (self.selected as i32 + delta).clamp(0, (n - 1).max(0)) as usize;
+        self.selected = if self.gantt.on && self.panes.focus == Panel::Graph {
+            // Rows there are in tree order, not spawn order.
+            gantt::step(&self.world, self.selected, delta)
+        } else {
+            (self.selected as i32 + delta).clamp(0, (n - 1).max(0)) as usize
+        };
         self.follow = false;
         self.pan_free = false;
         self.seek_sel = None;
@@ -1790,6 +1799,7 @@ fn separate(order: &[String], pos: &mut HashMap<String, (f32, f32)>, space: &Spa
 mod tests {
     use super::*;
     use crate::demo::DemoSource;
+    use crate::event::Audit;
     use crate::state::LogKind;
 
     fn spawn(world: &mut World, id: &str, parent: &str, ts: i64) {
@@ -1866,6 +1876,7 @@ mod tests {
             tool: "Bash".into(),
             detail: "ls".into(),
             key,
+            audit: Default::default(),
         };
         world.apply(&Event { ts, kind }, false);
     }
@@ -2658,6 +2669,7 @@ mod tests {
             tool: "Read".into(),
             detail: format!("f{n}"),
             key: n as u64,
+            audit: Default::default(),
         };
         let mut evs = vec![
             Event {
@@ -3086,6 +3098,7 @@ mod tests {
             tool: "probe".into(),
             detail: String::new(),
             key,
+            audit: Audit::default(),
         };
         let fail = |id: &str| Kind::Finish {
             id: id.into(),
@@ -3257,6 +3270,7 @@ mod tests {
                         tool: "probe".into(),
                         detail: String::new(),
                         key: rng.below(3) as u64,
+                        audit: Audit::default(),
                     },
                     7 => Kind::Text {
                         agent: id,
@@ -3315,6 +3329,7 @@ mod tests {
                 tool: "probe".into(),
                 detail: String::new(),
                 key: 1,
+                audit: Audit::default(),
             },
             Kind::ToolError { agent: "a".into() },
         ];

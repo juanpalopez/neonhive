@@ -346,7 +346,7 @@ pub fn json(a: &Summary, b: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Event, Kind, Tokens, ROOT};
+    use crate::event::{Audit, Event, Kind, Tokens, ROOT};
     use crate::report;
     use crate::state::World;
 
@@ -395,6 +395,7 @@ mod tests {
                     tool: "Read".into(),
                     detail: "SECRET-DETAIL".into(),
                     key: i as u64,
+                    audit: Audit::default(),
                 },
             ));
         }

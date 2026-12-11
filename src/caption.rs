@@ -289,6 +289,7 @@ mod tests {
             tool: "Bash".into(),
             detail: "cargo test".into(),
             key: 1,
+            audit: Default::default(),
         };
         let c = caption(&w, &evs, call.clone());
         assert_eq!(c.plain(), "explore ran the tool Bash: cargo test");

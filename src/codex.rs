@@ -19,8 +19,8 @@
 //! contract, so parsing is tolerant: unknown lines and fields are skipped.
 
 use crate::claude::SessionInfo;
-use crate::event::{Event, Kind, Source, Tokens, ROOT};
-use crate::util::{clean, parse_ts, str_hash64};
+use crate::event::{tidy_command, tidy_path, Access, Audit, Event, Kind, Source, Tokens, ROOT};
+use crate::util::{clean, one_line, parse_ts, str_hash64};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -364,6 +364,10 @@ struct State {
     execs: HashMap<String, Pending>,
     /// The latest `exec` call still running: completed items belong to it.
     open_exec: Option<String>,
+    /// Working directory the session first named, and the home directory:
+    /// audit paths are shown relative to them.
+    cwd: String,
+    home: String,
 }
 
 struct Pending {
@@ -424,6 +428,8 @@ impl State {
             shown: HashSet::new(),
             execs: HashMap::new(),
             open_exec: None,
+            cwd: String::new(),
+            home: std::env::var("HOME").unwrap_or_default(),
         }
     }
 
@@ -440,6 +446,13 @@ impl State {
                 self.last_ts = ts;
             }
             let p = &v["payload"];
+            // The first one only: paths relative to a directory that changes
+            // mid-session could name two files with the same text.
+            if let ("session_meta" | "turn_context", Some(cwd), true) =
+                (kind, p["cwd"].as_str(), self.cwd.is_empty())
+            {
+                self.cwd = cwd.to_string();
+            }
             match kind {
                 "session_meta" => {
                     if let Some(id) = p["id"].as_str() {
@@ -475,7 +488,15 @@ impl State {
         });
     }
 
-    fn tool(&self, out: &mut Vec<Event>, ts: i64, tool: String, detail: &str, key: u64) {
+    fn tool(
+        &self,
+        out: &mut Vec<Event>,
+        ts: i64,
+        tool: String,
+        detail: &str,
+        key: u64,
+        audit: Audit,
+    ) {
         out.push(Event {
             ts,
             kind: Kind::Tool {
@@ -483,8 +504,143 @@ impl State {
                 tool,
                 detail: clean(detail, 80),
                 key,
+                audit,
             },
         });
+    }
+
+    /// A path as the audit trail shows it. See [`tidy_path`].
+    fn path(&self, path: &str) -> String {
+        tidy_path(path.trim(), &self.cwd, &self.home)
+    }
+
+    /// Audit of a shell call, with the home directory as `~` in its command.
+    /// A script that may hold a patch (see [`patch_related`]) is shown only
+    /// in a known shape (see [`known_patch`]): the files its patch names are
+    /// written, and its command, when there is more than the tool, is shown
+    /// with the patch as `…`. Any other such script runs a command cut before
+    /// the patch (see [`cut_before_patch`]), and no file write is taken from
+    /// it. Anything else runs its command line.
+    fn shell_audit(&self, cmd: &[&str]) -> Audit {
+        if let [tool, patch] = cmd {
+            if PATCH_TOOLS.contains(tool) {
+                return self.patch_audit(patch);
+            }
+        }
+        let text = shell_text(cmd);
+        if !patch_related(&text) {
+            return Audit::new(Access::Execute, [tidy_command(&text, &self.home)]);
+        }
+        if let Some((head, patch)) = known_patch(&text) {
+            let writes = self.patch_audit(patch);
+            if PATCH_TOOLS.contains(&head) {
+                return writes;
+            }
+            let shown = format!("{} …", tidy_command(head, &self.home));
+            return Audit::new(Access::Execute, [shown]).and(writes);
+        }
+        let shown = tidy_command(&cut_before_patch(&text), &self.home);
+        // The mark that commands may be missing must survive the cut to the
+        // target length.
+        let shown = match shown.strip_suffix(REST_NOT_SHOWN) {
+            Some(head) => {
+                let room = Audit::TARGET_MAX - REST_NOT_SHOWN.chars().count();
+                format!("{}{REST_NOT_SHOWN}", one_line(head, room))
+            }
+            None => shown,
+        };
+        Audit::new(Access::Execute, [shown])
+    }
+
+    fn patch_audit(&self, patch: &str) -> Audit {
+        Audit::new(
+            Access::Write,
+            patch_targets(patch).into_iter().map(|p| self.path(p)),
+        )
+    }
+
+    /// Audit of a function call, by its name and arguments. With
+    /// [`State::item_audit`] and the call sites in [`State::item`], this is
+    /// where Codex tool names become a tool-neutral [`Access`]; a name not
+    /// handled is `Other`.
+    fn call_audit(&self, name: &str, args: &Value) -> Audit {
+        match name {
+            "shell" | "container.exec" | "local_shell" | "shell_command" | "exec_command" => {
+                // The first of the two that holds something: an empty
+                // `command` does not hide a `cmd`.
+                let empty = |v: &Value| match v {
+                    Value::Null => true,
+                    Value::String(s) => s.trim().is_empty(),
+                    Value::Array(a) => a.is_empty(),
+                    _ => false,
+                };
+                let cmd = [&args["command"], &args["cmd"]]
+                    .into_iter()
+                    .find(|v| !empty(v));
+                match cmd {
+                    Some(Value::String(s)) => self.shell_audit(&[s.as_str()]),
+                    Some(v @ Value::Array(_)) => self.shell_audit(&strings(v)),
+                    _ => Audit::default(),
+                }
+            }
+            "apply_patch" | "applypatch" => match args["input"].as_str().or(args["patch"].as_str())
+            {
+                Some(p) => self.patch_audit(p),
+                None => Audit::default(),
+            },
+            "view_image" => match args["path"].as_str() {
+                Some(p) => Audit::new(Access::Read, [self.path(p)]),
+                None => Audit::default(),
+            },
+            _ => Audit::default(),
+        }
+    }
+
+    /// Audit of a completed item (see [`effect`] for the same items' names).
+    fn item_audit(&self, ty: &str, it: &Value) -> Audit {
+        let s = |k: &str| it[k].as_str().unwrap_or("");
+        match ty {
+            "CommandExecution" => {
+                let parsed = it["parsed_cmd"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let kind = |c: &Value| c["type"].as_str().unwrap_or("").to_string();
+                let reads = !parsed.is_empty()
+                    && parsed
+                        .iter()
+                        .all(|c| matches!(kind(c).as_str(), "read" | "search" | "list_files"));
+                if reads {
+                    // A search or listing with no path covers the working
+                    // directory.
+                    let paths = parsed.iter().map(|c| {
+                        let p = c["path"].as_str().or(c["name"].as_str());
+                        p.map_or_else(|| ".".to_string(), |p| self.path(p))
+                    });
+                    Audit::new(Access::Read, paths)
+                } else {
+                    match &it["command"] {
+                        Value::String(c) => self.shell_audit(&[c.as_str()]),
+                        c => self.shell_audit(&strings(c)),
+                    }
+                }
+            }
+            "FileChange" => {
+                // Each changed file, and where a renamed one went.
+                let files = it["changes"].as_object().into_iter().flatten();
+                let paths = files.flat_map(|(path, change)| {
+                    let moved = [&change["move_path"], &change["update"]["move_path"]]
+                        .into_iter()
+                        .find_map(Value::as_str);
+                    std::iter::once(path.as_str()).chain(moved)
+                });
+                Audit::new(Access::Write, paths.map(|p| self.path(p)))
+            }
+            "WebSearch" => Audit::search(s("query")),
+            "Extension" if it["kind"] == "web.search" => Audit::search(s("query")),
+            "ImageView" => Audit::new(Access::Read, [self.path(s("path"))]),
+            _ => Audit::default(),
+        }
     }
 
     fn error(&self, out: &mut Vec<Event>) {
@@ -554,6 +710,7 @@ impl State {
                     tool,
                     &detail,
                     str_hash64(&[&full, &input]),
+                    self.call_audit(name, &args),
                 );
             }
             "custom_tool_call" => {
@@ -574,20 +731,35 @@ impl State {
                     self.open_exec = Some(call_id);
                     return;
                 }
-                let (tool, detail) = if name == "apply_patch" {
-                    ("apply_patch".to_string(), patch_files(input))
+                let (tool, detail, audit) = if name == "apply_patch" {
+                    (
+                        "apply_patch".to_string(),
+                        patch_files(input),
+                        self.patch_audit(input),
+                    )
+                } else if PATCH_TOOLS.contains(&name) {
+                    // Another name for the patch tool: shown as before,
+                    // audited as the patch it is.
+                    (name.to_string(), clean(input, 80), self.patch_audit(input))
                 } else {
-                    (name.to_string(), clean(input, 80))
+                    (name.to_string(), clean(input, 80), Audit::default())
                 };
                 self.shown.insert(call_id);
-                self.tool(out, self.last_ts, tool, &detail, key);
+                self.tool(out, self.last_ts, tool, &detail, key, audit);
             }
             "local_shell_call" => {
                 let cmd = strings(&p["action"]["command"]);
                 let (tool, detail) = shell_tool(&cmd);
                 self.shown.insert(call_id);
                 let key = str_hash64(&["shell", &p["action"]["command"].to_string()]);
-                self.tool(out, self.last_ts, tool, &detail, key);
+                self.tool(
+                    out,
+                    self.last_ts,
+                    tool,
+                    &detail,
+                    key,
+                    self.shell_audit(&cmd),
+                );
             }
             "web_search_call" => {
                 let a = &p["action"];
@@ -595,12 +767,19 @@ impl State {
                     .as_str()
                     .or(a["queries"][0].as_str())
                     .unwrap_or("");
+                // Opening a page is a fetch of its URL; anything else is a
+                // search.
+                let audit = match a["url"].as_str() {
+                    Some(url) => Audit::new(Access::Network, [url]),
+                    None => Audit::search(q),
+                };
                 self.tool(
                     out,
                     self.last_ts,
                     "web_search".into(),
                     q,
                     str_hash64(&["web_search", &a.to_string()]),
+                    audit,
                 );
             }
             "function_call_output" | "custom_tool_call_output" => {
@@ -610,7 +789,11 @@ impl State {
                         self.open_exec = None;
                     }
                     if !call.effects {
-                        self.tool(out, call.ts, "exec".into(), &call.detail, call.key);
+                        // A script that ran with no visible effect. Its
+                        // source is not a command (its first line can be
+                        // text the agent wrote), so the audit is `Other`.
+                        let audit = Audit::default();
+                        self.tool(out, call.ts, "exec".into(), &call.detail, call.key, audit);
                     }
                     if text.starts_with("Script failed") {
                         self.error(out);
@@ -729,6 +912,7 @@ impl State {
                 tool.clone(),
                 &detail,
                 item_key(&tool, item),
+                self.item_audit(ty, item),
             );
         }
         if failed {
@@ -884,12 +1068,26 @@ fn strings(v: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// The command line a shell call runs: the script of `sh -lc <script>`.
+/// The command line a shell call runs: the script of `sh -lc <script>` when
+/// the program is a known shell, and the whole argument list otherwise
+/// (`python3 -c <code>` keeps its interpreter).
 fn shell_text(cmd: &[&str]) -> String {
     match cmd {
-        [_, flag, script, ..] if matches!(*flag, "-lc" | "-c") => script.to_string(),
+        [shell, flag, script, ..] if is_shell(shell) && matches!(*flag, "-lc" | "-c") => {
+            script.to_string()
+        }
         _ => cmd.join(" "),
     }
+}
+
+/// Whether `program` (a name or a path) is a shell that runs `-c <script>`.
+fn is_shell(program: &str) -> bool {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    matches!(
+        name,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" | "fish" | "pwsh"
+    )
 }
 
 /// A shell call, or a patch applied through the shell (legacy files).
@@ -905,16 +1103,194 @@ fn shell_tool(cmd: &[&str]) -> (String, String) {
 }
 
 /// Files named in an `apply_patch` body.
-fn patch_files(patch: &str) -> String {
-    let files: Vec<&str> = patch
+fn patch_paths(patch: &str) -> Vec<&str> {
+    patch
         .lines()
         .filter_map(|l| {
             ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
                 .iter()
                 .find_map(|p| l.strip_prefix(p))
         })
-        .collect();
-    file_list(&files)
+        .collect()
+}
+
+/// The same files as a display detail.
+fn patch_files(patch: &str) -> String {
+    file_list(&patch_paths(patch))
+}
+
+/// Files an `apply_patch` body writes: those it names, and the new name of
+/// each file it moves.
+fn patch_targets(patch: &str) -> Vec<&str> {
+    let mut files = patch_paths(patch);
+    files.extend(
+        patch
+            .lines()
+            .filter_map(|l| l.strip_prefix("*** Move to: ")),
+    );
+    files
+}
+
+/// The names a patch tool goes by in a shell script.
+const PATCH_TOOLS: [&str; 2] = ["apply_patch", "applypatch"];
+
+/// The lines of the patch format.
+const PATCH_MARKERS: [&str; 7] = [
+    "*** Begin Patch",
+    "*** End Patch",
+    "*** Add File:",
+    "*** Update File:",
+    "*** Delete File:",
+    "*** Move to:",
+    "*** End of File",
+];
+
+/// What ends a patch-related command that is not in a known shape: the text
+/// from the patch on is cut, and may hold commands.
+pub const REST_NOT_SHOWN: &str = " … (rest of script not shown)";
+
+/// Whether a shell script may hold a patch: it names a patch tool, holds a
+/// `*** Begin Patch` line, or feeds a heredoc and holds a patch line. Such a
+/// script is shown only in a known shape (see [`known_patch`]) and cut
+/// before the patch otherwise (see [`cut_before_patch`]).
+fn patch_related(script: &str) -> bool {
+    PATCH_TOOLS.iter().any(|t| script.contains(t))
+        || script.contains("*** Begin Patch")
+        || (script.contains("<<") && PATCH_MARKERS.iter().any(|m| script.contains(m)))
+}
+
+/// A shell script in one of the two shapes whose every command is known,
+/// matched exactly from start to end:
+///
+/// ```text
+/// [cd WORD && ]...apply_patch <<'TAG'        (or <<"TAG")
+/// *** Begin Patch
+/// ...
+/// *** End Patch
+/// TAG
+///
+/// [cd WORD && ]...apply_patch '*** Begin Patch ... *** End Patch'
+/// ```
+///
+/// `applypatch` is the same tool. WORD is letters, digits and `._/~-`; TAG
+/// is letters, digits and `_`. The patch holds `*** Begin Patch` and
+/// `*** End Patch` once each (see [`whole_patch`]), and in a heredoc no line
+/// before the closing one is TAG. Only blanks may follow. The script holds no
+/// carriage return or other control character but newline and tab, and no
+/// line ends in `\`. The quoted tag or the single quotes make the shell take
+/// the patch as it is, so the commands run are the `cd`s and the tool.
+///
+/// The result is the command text before the patch (`cd src && apply_patch`)
+/// and the patch. Anything else is `None`.
+fn known_patch(script: &str) -> Option<(&str, &str)> {
+    if script
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+        || script.split('\n').any(|l| l.ends_with('\\'))
+    {
+        return None;
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._/~-".contains(c);
+    let mut rest = script;
+    while let Some(dir) = rest.strip_prefix("cd ") {
+        let len = dir.find(|c: char| !plain(c)).unwrap_or(dir.len());
+        if len == 0 {
+            return None;
+        }
+        rest = dir[len..].strip_prefix(" && ")?;
+    }
+    let tool = PATCH_TOOLS.iter().find(|t| rest.starts_with(**t))?;
+    let after = &rest[tool.len()..];
+    let head = &script[..script.len() - after.len()];
+    let patch = heredoc_patch(after).or_else(|| quoted_patch(after))?;
+    Some((head, patch))
+}
+
+/// Only blanks.
+fn blank(s: &str) -> bool {
+    s.chars().all(|c| matches!(c, ' ' | '\t' | '\n'))
+}
+
+/// Whether `patch` is one patch: it starts with `*** Begin Patch`, ends
+/// with `*** End Patch`, and holds neither anywhere else.
+fn whole_patch(patch: &str) -> bool {
+    let (begin, end) = ("*** Begin Patch", "*** End Patch");
+    patch.starts_with(begin)
+        && patch.ends_with(end)
+        && patch.matches(begin).count() == 1
+        && patch.matches(end).count() == 1
+}
+
+/// The patch of ` <<'TAG'` (or `<<"TAG"`), a newline, the patch, and a line
+/// that is exactly TAG, the first such line. See [`known_patch`].
+fn heredoc_patch(s: &str) -> Option<&str> {
+    let s = s.strip_prefix(" <<")?;
+    let quote = s.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let s = &s[1..];
+    let len = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    if len == 0 {
+        return None;
+    }
+    let tag = &s[..len];
+    let body = s[len..].strip_prefix(quote)?.strip_prefix('\n')?;
+    let mut at = 0;
+    for line in body.split_inclusive('\n') {
+        if line.strip_suffix('\n').unwrap_or(line) == tag {
+            let patch = body[..at].strip_suffix('\n')?;
+            let first = patch.split('\n').next();
+            let last = patch.rsplit('\n').next();
+            let shape = first == Some("*** Begin Patch")
+                && last == Some("*** End Patch")
+                && whole_patch(patch);
+            return (shape && blank(&body[at + line.len()..])).then_some(patch);
+        }
+        at += line.len();
+    }
+    None
+}
+
+/// The patch of spaces or tabs, then one single-quoted argument. See
+/// [`known_patch`].
+fn quoted_patch(s: &str) -> Option<&str> {
+    let arg = s.trim_start_matches([' ', '\t']);
+    if arg.len() == s.len() {
+        return None;
+    }
+    let arg = arg.strip_prefix('\'')?;
+    let end = arg.find('\'')?;
+    let patch = &arg[..end];
+    (whole_patch(patch) && blank(&arg[end + 1..])).then_some(patch)
+}
+
+/// A patch-related script not in a known shape, as the audit trail shows it:
+/// the text before the first patch tool name, `<<`, `*** ` or quote
+/// character, without a word cut in two, then [`REST_NOT_SHOWN`]. That text
+/// is kept only when it is plain: printable ASCII, blanks and newlines, with
+/// no `\`, `$` or backquote; otherwise nothing is kept before the mark. So no
+/// patch line shows, and every command not shown is after the mark.
+fn cut_before_patch(script: &str) -> String {
+    let stop = PATCH_TOOLS
+        .iter()
+        .filter_map(|t| script.find(t))
+        .chain(script.find("<<"))
+        .chain(script.find("*** "))
+        .chain(script.find(['\'', '"', '`']))
+        .min()
+        .unwrap_or(script.len());
+    let head = &script[..stop];
+    // A word cut in two loses its first part too.
+    let head = head.trim_end_matches(|c: char| !c.is_whitespace() && !";&|()".contains(c));
+    let plain = head.chars().all(|c| {
+        (c.is_ascii_graphic() || matches!(c, ' ' | '\t' | '\n')) && !matches!(c, '\\' | '$' | '`')
+    });
+    let head = if plain { head.trim_end() } else { "" };
+    if head.is_empty() {
+        REST_NOT_SHOWN.trim_start().to_string()
+    } else {
+        format!("{head}{REST_NOT_SHOWN}")
+    }
 }
 
 /// `lib.rs`, or `lib.rs +2` for three files.
@@ -1680,6 +2056,504 @@ mod tests {
         assert_eq!(tools[0].1, tools[2].1);
         assert_eq!(tools[3].1, tools[4].1);
         assert_ne!(tools[3].1, tools[5].1);
+    }
+
+    /// `kind target|target`, parts joined by ` + `.
+    fn show(audit: &Audit) -> String {
+        if audit.parts().count() == 0 {
+            return "other".into();
+        }
+        let parts: Vec<String> = audit
+            .parts()
+            .map(|(access, targets)| format!("{} {}", access.name(), targets.join("|")))
+            .collect();
+        parts.join(" + ")
+    }
+
+    /// [`show`] of every tool call, in order.
+    fn audits(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                Kind::Tool { audit, .. } => Some(show(audit)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A state whose session runs in `/home/u/proj`, for `home` `/home/u`.
+    fn st() -> State {
+        let mut st = State::new(ROOT.into());
+        st.cwd = "/home/u/proj".into();
+        st.home = "/home/u".into();
+        st
+    }
+
+    /// The patch of the reviewed inputs.
+    const PATCH: &str = "*** Begin Patch\n*** Add File: a.txt\n+BODYLINE\n*** End Patch";
+
+    #[test]
+    fn only_the_known_patch_shapes_are_shown_and_the_rest_fails_closed() {
+        let st = st();
+        let sh = |script: &str| show(&st.shell_audit(&["bash", "-lc", script]));
+        let p = PATCH;
+        let rest = "execute … (rest of script not shown)";
+        for (script, want) in [
+            // The known shapes.
+            (format!("apply_patch <<'EOF'\n{p}\nEOF"), "write a.txt"),
+            (format!("applypatch <<\"EOF\"\n{p}\nEOF\n \n"), "write a.txt"),
+            (
+                format!("cd src && apply_patch <<'EOF'\n{p}\nEOF\n"),
+                "execute cd src && apply_patch … + write a.txt",
+            ),
+            (format!("apply_patch '{p}'"), "write a.txt"),
+            (
+                format!("cd /home/u/x && cd ../y && apply_patch \t'{p}'\n"),
+                "execute cd ~/x && cd ../y && apply_patch … + write a.txt",
+            ),
+            // The reviewed inputs: none is a known shape.
+            ("apply_patch\n'run'".to_string(), rest),
+            (
+                format!("apply_patch <<'EOF' \\\n&& run HIDDEN\n{p}\nEOF\nrun AFTER"),
+                rest,
+            ),
+            (
+                format!("apply_patch <<'EOF' && run \"a\nb\" && run HIDDEN\n{p}\nEOF\nrun AFTER"),
+                rest,
+            ),
+            (
+                "cat <<A; apply_patch <<B\nB\nA\n+SECRETBODY\nB\nrun AFTER".to_string(),
+                "execute cat … (rest of script not shown)",
+            ),
+            (format!("apply_patch <<'EOF' \n{p}\nEOF \nrun HIDDEN\nEOF"), rest),
+            (format!("apply_patch <<'EOF'\r\n{p}\nEOF\r\nrun HIDDEN\nEOF"), rest),
+            (format!("apply_patch <<EOF\r\n{p}\nEOF\n+SECRETBODY\n"), rest),
+            (
+                format!("apply_patch <<EOF X\n{p}\nEOF\n+SECRETBODY\nEOF X\nrun AFTER"),
+                rest,
+            ),
+            (
+                "apply_patch <<EOF\n*** Begin Patch\n+x \\\\\nEOF\nrun HIDDEN\ncat <<EOF\nhello\nEOF\nrun AFTER"
+                    .to_string(),
+                rest,
+            ),
+            (
+                format!("printf '%s\\n' '*** Begin Patch' '*** Add File: a.txt' '+x' '*** End Patch' | apply_patch\nrun HIDDEN\napply_patch <<'EOF'\n{p}\nEOF\nrun AFTER"),
+                "execute printf … (rest of script not shown)",
+            ),
+            (
+                "apply_patch \"*** Begin Patch\n*** Add File: a.txt\n+$(run HIDDEN)\n*** End Patch\"\nrun AFTER".to_string(),
+                rest,
+            ),
+            (
+                "apply_patch '*** Begin Patch\n*** Add File: a.txt\n+x'\"$(run HIDDEN)\"'\n*** End Patch'\nrun AFTER".to_string(),
+                rest,
+            ),
+            (
+                "apply_patch <<EOF\n*** Begin Patch\n*** Add File: a.txt\n+$(run HIDDEN)\n*** End Patch\nEOF".to_string(),
+                rest,
+            ),
+            (format!("a\\pply_patch <<'EOF'\n{p}\nEOF"), rest),
+            (format!("ap'ply'_patch <<'EOF'\n{p}\nEOF"), rest),
+            // A patch followed by another command is not a known shape.
+            (format!("apply_patch <<'EOF'\n{p}\nEOF\nrun AFTER"), rest),
+            // Plain text before the patch stays, a cut word goes.
+            (
+                format!("cd /home/u/proj && make;apply_patch '{p}'"),
+                "execute cd ~/proj && make; … (rest of script not shown)",
+            ),
+            (
+                format!("make && ./apply_patch '{p}'"),
+                "execute make && … (rest of script not shown)",
+            ),
+            // Text before the patch that is not plain goes too.
+            (format!("echo $X; apply_patch '{p}'"), rest),
+            // Not patch-related: shown as it is.
+            (
+                "cat <<EOF\n*** note\nEOF".to_string(),
+                "execute cat <<EOF *** note EOF",
+            ),
+        ] {
+            let got = sh(&script);
+            assert_eq!(got, want, "{script:?}");
+            for secret in ["BODYLINE", "SECRETBODY", "HIDDEN", "AFTER", "hello"] {
+                assert!(!got.contains(secret), "{script:?} -> {got}");
+            }
+        }
+        // A patch given to the tool directly, not through a shell.
+        assert_eq!(
+            show(&st.shell_audit(&["apply_patch", PATCH])),
+            "write a.txt"
+        );
+        assert_eq!(show(&st.shell_audit(&["applypatch", PATCH])), "write a.txt");
+        let args = serde_json::json!({ "input": PATCH });
+        assert_eq!(show(&st.call_audit("applypatch", &args)), "write a.txt");
+        // More than that is a command, cut before the patch.
+        assert_eq!(
+            show(&st.shell_audit(&["apply_patch", PATCH, "&&", "rm", "x"])),
+            "execute … (rest of script not shown)"
+        );
+        // A helper whose name holds a tool name fails closed too.
+        assert_eq!(
+            sh("ls && apply_patch_helper.sh --token X && rm -rf build"),
+            "execute ls && … (rest of script not shown)"
+        );
+        // Commands lose the home path.
+        assert_eq!(
+            sh("cd /home/u/proj && cat /home/u/.ssh/config"),
+            "execute cd ~/proj && cat ~/.ssh/config"
+        );
+        // The mark survives the cut to the target length.
+        let long = format!("echo {} && apply_patch <<'EOF\n{PATCH}", "x".repeat(400));
+        let got = sh(&long);
+        assert!(got.ends_with("… (rest of script not shown)"), "{got}");
+        assert_eq!(
+            got.chars().count(),
+            "execute ".len() + Audit::TARGET_MAX,
+            "{got}"
+        );
+    }
+
+    /// Whether `shown` (an audit as [`show`] gives it) is what a known patch
+    /// shape gives: its writes, after `[cd WORD && ]...TOOL …` when there are
+    /// `cd`s.
+    fn canonical(shown: &str) -> bool {
+        let Some(exec) = shown.strip_prefix("execute ") else {
+            return shown.starts_with("write ");
+        };
+        let Some((cmd, writes)) = exec.split_once(" + ") else {
+            return false;
+        };
+        let mut rest = cmd;
+        while let Some(dir) = rest.strip_prefix("cd ") {
+            let len = dir
+                .find(|c: char| !(c.is_ascii_alphanumeric() || "._/~-".contains(c)))
+                .unwrap_or(dir.len());
+            match dir[len..].strip_prefix(" && ") {
+                Some(r) if len > 0 => rest = r,
+                _ => return false,
+            }
+        }
+        matches!(rest, "apply_patch …" | "applypatch …") && writes.starts_with("write ")
+    }
+
+    /// Scripts built from patches in every form (heredocs quoted and not,
+    /// `<<-`, here-strings, arguments, pipes, two patches, text after the
+    /// heredoc operator, odd delimiters, continuations, CR, NBSP, form feed,
+    /// substitutions, quoted tool names) and commands around them. Each
+    /// command has its own word and each patch body line its own mark. No
+    /// body mark ever shows, and each audit ends with the mark that the rest
+    /// is not shown or is what a known shape gives; a known shape holds no
+    /// command but `cd` and the tool. All checked without running a shell.
+    #[test]
+    fn generated_scripts_never_show_a_patch_and_never_hide_a_command() {
+        let st = st();
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = |n: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        let tools = [
+            "apply_patch",
+            "applypatch",
+            "apply_patch",
+            "a\\pply_patch",
+            "ap'ply'_patch",
+            "\"apply_patch\"",
+        ];
+        let delims = [
+            ("'EOF'", "EOF"),
+            ("\"EOF\"", "EOF"),
+            ("\\EOF", "EOF"),
+            ("EOF", "EOF"),
+            ("'END-PATCH'", "END-PATCH"),
+            ("PATCH.END", "PATCH.END"),
+            ("E'O'F", "EOF"),
+            ("-'EOF'", "\tEOF"),
+            (" 'EOF'", "EOF"),
+            ("'EOF' ", "EOF"),
+            ("\"$(x)\"", "$(x)"),
+            ("'EOF'", "EOF "),
+            ("'A_1'", "A_1"),
+        ];
+        let tails = [
+            "",
+            " 2>&1",
+            " | tee log",
+            " && CMD",
+            "; CMD",
+            " >out.txt",
+            " \\",
+        ];
+        let joins = ["\n", " && ", "; ", " || ", " | ", " \\\n", "\n\n"];
+        let (mut cases, mut known, mut rest_marks) = (0, 0, 0);
+        for case in 0..5_000 {
+            let mut script = String::new();
+            let mut marks = Vec::new();
+            let mut commands = 0;
+            // A third of the scripts stay near the known shapes.
+            let near = next(3) == 0;
+            let cmd = |script: &mut String, n: &mut usize, tag: &str| {
+                *n += 1;
+                script.push_str(&format!("run{case}{tag}{n} --flag"));
+            };
+            if next(3) == 0 {
+                for _ in 0..1 + next(2) {
+                    script.push_str(&format!("cd d{} && ", next(9)));
+                }
+            }
+            let patches = if near { 1 } else { 1 + next(3) };
+            for p in 0..patches {
+                if !near && next(3) == 0 {
+                    cmd(&mut script, &mut commands, "before");
+                    script.push_str(joins[next(joins.len())]);
+                }
+                let tool = tools[next(if near { 2 } else { tools.len() })];
+                let mut body = format!("*** Begin Patch\n*** Add File: f{p}.txt\n");
+                for l in 0..1 + next(3) {
+                    let mark = format!("BODY{case}x{p}x{l}");
+                    let line = [
+                        format!("+{mark}"),
+                        format!("+$(run {mark})"),
+                        format!("+`{mark}`"),
+                        format!("+{mark} \\"),
+                        format!("+{mark}'"),
+                        "EOF".to_string(),
+                    ][next(if near { 3 } else { 6 })]
+                    .clone();
+                    if line != "EOF" {
+                        marks.push(mark);
+                    }
+                    body.push_str(&line);
+                    body.push('\n');
+                }
+                body.push_str("*** End Patch");
+                match next(if near { 5 } else { 9 }) {
+                    0..=3 => {
+                        let (open, close) = delims[next(if near { 2 } else { delims.len() })];
+                        let mut tail = tails[next(if near { 1 } else { tails.len() })].to_string();
+                        if tail.contains("CMD") {
+                            commands += 1;
+                            tail = tail.replace("CMD", &format!("run{case}tail{commands}"));
+                        }
+                        script.push_str(&format!("{tool} <<{open}{tail}\n{body}\n{close}"));
+                    }
+                    4 => script.push_str(&format!("{tool} '{body}'")),
+                    5 => script.push_str(&format!("{tool} \"{body}\"")),
+                    6 => script.push_str(&format!("{tool} <<< '{body}'")),
+                    7 => {
+                        let lines: Vec<String> = body.lines().map(|l| format!("'{l}'")).collect();
+                        script.push_str(&format!("printf '%s\\n' {} | {tool}", lines.join(" ")));
+                    }
+                    _ => script.push_str(&format!("cat <<'P' | {tool}\n{body}\nP")),
+                }
+                if !near && next(2) == 0 {
+                    script.push_str(joins[next(joins.len())]);
+                } else {
+                    script.push('\n');
+                }
+            }
+            if next(if near { 4 } else { 2 }) == 0 {
+                cmd(&mut script, &mut commands, "after");
+            }
+            // Characters a shell reads in its own way.
+            match next(8) {
+                0 => script = script.replacen('\n', "\r\n", 1 + next(3)),
+                1 => script = script.replacen(' ', "\u{a0}", 1),
+                2 => script = script.replacen('\n', "\u{c}\n", 1),
+                3 => script = script.replacen(" &&", "\t&&", 1),
+                _ => {}
+            }
+            cases += 1;
+            let got = show(&st.shell_audit(&["bash", "-lc", &script]));
+            for mark in &marks {
+                assert!(!got.contains(mark.as_str()), "{script:?}\n-> {got:?}");
+            }
+            let rest = got.ends_with(REST_NOT_SHOWN);
+            let ok = canonical(&got);
+            assert!(rest || ok, "{script:?}\n-> {got:?}");
+            if ok {
+                // A known shape: nothing ran but the `cd`s and the tool.
+                assert!(!script.contains(&format!("run{case}")), "{script:?}");
+                known += 1;
+            }
+            rest_marks += usize::from(rest);
+        }
+        assert_eq!(cases, 5_000);
+        assert!(
+            known > 0 && rest_marks > 0,
+            "{known} known, {rest_marks} cut"
+        );
+    }
+
+    #[test]
+    fn only_a_known_shell_has_its_script_taken_as_the_command() {
+        let st = st();
+        assert_eq!(
+            show(&st.shell_audit(&["python3", "-c", "apply_patch '*** Add File: a.rs'"])),
+            "execute python3 -c … (rest of script not shown)"
+        );
+        assert_eq!(
+            show(&st.shell_audit(&["python3", "-c", "import os; print(1)"])),
+            "execute python3 -c import os; print(1)"
+        );
+        assert_eq!(
+            show(&st.shell_audit(&["/usr/bin/zsh", "-c", "ls"])),
+            "execute ls"
+        );
+    }
+
+    #[test]
+    fn an_empty_command_field_does_not_hide_the_other() {
+        let st = st();
+        for args in [
+            r#"{"command":"","cmd":"ls"}"#,
+            r#"{"command":[],"cmd":"ls"}"#,
+            r#"{"command":null,"cmd":["ls"]}"#,
+        ] {
+            let v: Value = serde_json::from_str(args).unwrap();
+            assert_eq!(
+                show(&st.call_audit("exec_command", &v)),
+                "execute ls",
+                "{args}"
+            );
+        }
+        let v: Value = serde_json::from_str(r#"{"command":"","cmd":""}"#).unwrap();
+        assert_eq!(show(&st.call_audit("exec_command", &v)), "other");
+    }
+
+    #[test]
+    fn a_patch_naming_a_file_twice_lists_it_once() {
+        let st = st();
+        let patch = "*** Begin Patch\n*** Update File: a.rs\n@@\n-a\n+b\n*** Update File: a.rs\n@@\n-c\n+d\n*** Update File: b.rs\n*** Move to: b.rs\n*** End Patch";
+        assert_eq!(show(&st.patch_audit(patch)), "write a.rs|b.rs");
+    }
+
+    #[test]
+    fn renames_list_both_names() {
+        let st = st();
+        let patch = "*** Begin Patch\n*** Update File: old.rs\n*** Move to: new.rs\n@@\n-a\n+b\n*** End Patch";
+        assert_eq!(show(&st.patch_audit(patch)), "write old.rs|new.rs");
+        let item: Value = serde_json::from_str(
+            r#"{"changes":{"/home/u/proj/a.rs":{"type":"update","move_path":"/home/u/proj/b.rs"},"/home/u/proj/c.rs":{"update":{"move_path":"/home/u/proj/d.rs"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            show(&st.item_audit("FileChange", &item)),
+            "write a.rs|b.rs|c.rs|d.rs"
+        );
+    }
+
+    #[test]
+    fn paths_stay_relative_to_the_first_working_directory() {
+        let s = Scratch::new("audit-cwd");
+        s.lines(
+            ROOT_FILE,
+            &[
+                meta("t-root", ""),
+                item(1, r#"{"type":"FileChange","id":"i1","changes":{"/work/proj/sub/a.rs":{"type":"add"}}}"#),
+                env(2, "turn_context", r#"{"cwd":"/work/proj/sub"}"#),
+                item(3, r#"{"type":"FileChange","id":"i2","changes":{"/work/proj/sub/sub/a.rs":{"type":"add"}}}"#),
+            ],
+        );
+        let events = CodexSource::open(&s.path(ROOT_FILE)).poll();
+        assert_eq!(audits(&events), ["write sub/a.rs", "write sub/sub/a.rs"]);
+    }
+
+    #[test]
+    fn classifies_tool_calls_for_the_audit_trail() {
+        let s = Scratch::new("audit");
+        s.lines(
+            ROOT_FILE,
+            &[
+                // The session's working directory is /work/proj.
+                meta("t-root", ""),
+                env(1, "response_item", r#"{"type":"function_call","name":"shell","call_id":"a","arguments":"{\"command\":[\"bash\",\"-lc\",\"cargo build\"]}"}"#),
+                env(1, "response_item", r#"{"type":"function_call","name":"shell_command","call_id":"b","arguments":"{\"command\":\"ls -la\"}"}"#),
+                env(1, "response_item", r#"{"type":"function_call","name":"exec_command","call_id":"c","arguments":"{\"cmd\":\"make\"}"}"#),
+                env(1, "response_item", r#"{"type":"function_call","name":"shell","call_id":"d","arguments":"{\"command\":[\"apply_patch\",\"*** Begin Patch\\n*** Update File: /work/proj/src/m.rs\\n+PRIVATE\\n*** Add File: n.rs\\n*** End Patch\"]}"}"#),
+                env(2, "response_item", r#"{"type":"custom_tool_call","name":"apply_patch","call_id":"e","input":"*** Begin Patch\n*** Delete File: old.rs\n*** End Patch"}"#),
+                env(2, "response_item", r#"{"type":"local_shell_call","call_id":"f","status":"completed","action":{"type":"exec","command":["git","status"]}}"#),
+                env(3, "response_item", r#"{"type":"web_search_call","status":"completed","action":{"type":"search","query":"ratatui"}}"#),
+                env(3, "response_item", r#"{"type":"web_search_call","status":"completed","action":{"type":"open_page","url":"https://example.org/doc?key=PRIVATE"}}"#),
+                item(4, r#"{"type":"CommandExecution","id":"i1","command":["zsh","-lc","sed -n 1,5p src/lib.rs"],"parsed_cmd":[{"type":"read","cmd":"sed","name":"lib.rs","path":"/work/proj/src/lib.rs"}],"status":"completed","exit_code":0}"#),
+                item(4, r#"{"type":"CommandExecution","id":"i2","command":["zsh","-lc","rg main"],"parsed_cmd":[{"type":"search","cmd":"rg main","query":"main"}],"status":"completed","exit_code":0}"#),
+                item(4, r#"{"type":"CommandExecution","id":"i3","command":["zsh","-lc","cat a.rs && cargo test"],"parsed_cmd":[{"type":"read","path":"a.rs"},{"type":"unknown","cmd":"cargo test"}],"status":"completed","exit_code":0}"#),
+                item(5, r#"{"type":"FileChange","id":"i4","changes":{"/work/proj/src/a.rs":{"type":"update","diff":"PRIVATE"},"/tmp/b.rs":{"type":"add"}},"status":"completed"}"#),
+                item(5, r#"{"type":"WebSearch","id":"i5","query":"tokio select"}"#),
+                item(5, r#"{"type":"Extension","id":"i6","kind":"web.search","query":"serde"}"#),
+                item(5, r#"{"type":"ImageView","id":"i7","path":"/work/proj/shot.png"}"#),
+                // A code-mode script with no visible effect: its source can
+                // be the agent's own words, so it is not listed as a command.
+                env(6, "response_item", r#"{"type":"custom_tool_call","name":"exec","call_id":"g","input":"\n  text('Here is my answer to the user: hi');\nmore();"}"#),
+                env(7, "response_item", r#"{"type":"custom_tool_call_output","call_id":"g","output":"Script completed"}"#),
+            ],
+        );
+        let events = CodexSource::open(&s.path(ROOT_FILE)).poll();
+        assert_eq!(
+            audits(&events),
+            vec![
+                "execute cargo build",
+                "execute ls -la",
+                "execute make",
+                "write src/m.rs|n.rs",
+                "write old.rs",
+                "execute git status",
+                "network search: ratatui",
+                "network https://example.org/doc",
+                "read src/lib.rs",
+                "read .",
+                "execute cat a.rs && cargo test",
+                "write /tmp/b.rs|src/a.rs",
+                "network search: tokio select",
+                "network search: serde",
+                "read shot.png",
+                "other",
+            ]
+        );
+        // Only targets are kept: no patch body, no diff.
+        assert!(!audits(&events).join(" ").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn unknown_tools_and_malformed_input_are_other() {
+        let s = Scratch::new("audit-other");
+        let long = "x".repeat(5_000);
+        s.lines(
+            ROOT_FILE,
+            &[
+                meta("t-root", ""),
+                // Not tools this adapter classifies, whatever their arguments.
+                env(1, "response_item", r#"{"type":"function_call","name":"update_plan","call_id":"a","arguments":"{\"command\":\"ls\"}"}"#),
+                env(1, "response_item", r#"{"type":"function_call","name":"read","namespace":"mcp__files","call_id":"b","arguments":"{\"path\":\"/etc/hosts\"}"}"#),
+                env(1, "response_item", r#"{"type":"custom_tool_call","name":"future_tool","call_id":"c","input":"rm -rf /"}"#),
+                item(1, r#"{"type":"McpToolCall","id":"i1","server":"files","tool":"write","arguments":{"path":"/etc/hosts"}}"#),
+                // Known tools whose input is not what is expected.
+                env(2, "response_item", r#"{"type":"function_call","name":"shell","call_id":"d","arguments":"not json"}"#),
+                env(2, "response_item", r#"{"type":"function_call","name":"shell","call_id":"e","arguments":"{\"command\":7}"}"#),
+                env(2, "response_item", r#"{"type":"function_call","call_id":"f"}"#),
+                env(2, "response_item", r#"{"type":"custom_tool_call","name":"apply_patch","call_id":"g","input":"no files named"}"#),
+                env(2, "response_item", r#"{"type":"web_search_call","action":null}"#),
+                item(2, r#"{"type":"FileChange","id":"i2","changes":"oops"}"#),
+                item(2, r#"{"type":"ImageView","id":"i3"}"#),
+                // A huge command is cut, not dropped.
+                item(3, &format!(r#"{{"type":"CommandExecution","id":"i4","command":["zsh","-lc","echo {long}"],"parsed_cmd":[]}}"#)),
+            ],
+        );
+        s.append(ROOT_FILE, "{\"timestamp\":\"2026-01-01T00:00:09.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"argu\n");
+        let events = CodexSource::open(&s.path(ROOT_FILE)).poll();
+        let got = audits(&events);
+        assert_eq!(got.len(), 12, "{got:?}");
+        // Unknown tools and known ones with malformed input: `other`, with
+        // no kind and no target.
+        assert!(got[..11].iter().all(|a| a == "other"), "{got:?}");
+        assert!(got[11].starts_with("execute echo xxx"));
+        assert_eq!(
+            got[11].chars().count(),
+            "execute ".len() + Audit::TARGET_MAX
+        );
     }
 
     #[test]

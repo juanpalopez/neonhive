@@ -55,6 +55,7 @@ No Rust toolchain? Prebuilt binaries and Homebrew are on the way; see [Install](
 - **Cost estimates.** Estimated cost per agent, per agent type and for the whole session, and how much of it the subagents spent. See [Cost estimates](#cost-estimates).
 - **Stuck and loop detection.** Agents that repeat the exact same tool call in quick succession (polling with pauses between calls does not count), fail several calls in a row or go silent mid-task are flagged in orange on the graph, in the roster and in the inspector, which says why. Works in replay too.
 - **Session reports.** `neonhive report` prints a Markdown or JSON summary of a session: tokens by kind, estimated cost, an agent table, most used tools, failures and health flags. Paste it into a pull request or feed it to a script.
+- **Audit trail.** What each agent did on the machine: commands run, files read, files written or edited, URLs fetched and web searches. In the inspector (`AUDIT`, at the end; press `z` on the focused inspector for the whole list), and in `neonhive report --audit` when you ask for it. See [Session reports](#session-reports).
 - **Session comparison.** `neonhive compare A B` puts two sessions side by side with the difference in agents, tokens, estimated cost, duration, tool calls and error rate: the same task with two prompts or two models. See [Comparing two sessions](#comparing-two-sessions).
 - **Watchdog.** `neonhive watch` follows a session with no UI and prints one line per alert: an agent failed, an agent is looping, erroring or stalled, or the session passed a token or cost budget. Exit codes make it usable in scripts and CI. See [Watching a session](#watching-a-session).
 
@@ -260,6 +261,91 @@ per agent, the ten most used tools, a list of failed agents and agents with tool
 errors, and the agents flagged as looping, erroring or stalled, with the reason. It
 renders on GitHub.
 
+With `--audit` the report also ends with the audit trail; without it, nothing of
+the trail is in the report, Markdown or JSON:
+
+```sh
+neonhive report --audit                  # Markdown with the audit trail
+neonhive report --json --audit           # JSON with the audit keys
+```
+
+The audit trail lists, for each agent, the commands it ran, the files it read,
+the files it wrote or edited and its network use (URLs fetched, web searches),
+most recent first, with how often each was used, and how many of its tool calls
+were not classified (MCP tools and tools the adapter does not know). Each entry
+is printed as inline code, so nothing in it is read as Markdown. Markdown lists
+up to 10 entries of each kind per agent; JSON carries every kept entry in
+`agents[].audit.entries` (`kind`, `target`, `count`, `last_ms`), with call counts
+per kind in `agents[].audit.calls` (`read`, `write`, `execute`, `network`,
+`other`) and, for the session, in `audit.calls`. A web search is a `network`
+entry whose target is `search: ` followed by the query. A call that both ran a
+command and wrote files (`cd src && apply_patch …`) counts under both kinds.
+
+The trail keeps at most 50 entries of each kind per agent (200 in all). When a
+kind is full, the entry used longest ago is dropped and `agents[].audit.dropped`
+counts it. One tool call lists at most 16 targets of each kind (a patch can name
+hundreds of files); the distinct targets past that are not kept and are counted
+in `dropped` too, which Markdown reports as entries not kept. The call counts
+per kind stay complete, but the count on each entry (how many tool calls named
+it, once per call) is the count since that entry was last added: an entry that
+was dropped and used again starts over at 1.
+
+What the trail does to limit what it shows:
+
+- Each entry is one line of at most 160 characters; control characters and
+  invisible format characters that can hide or reorder text (bidirectional
+  controls, the zero-width space, the byte order mark and the like) are
+  removed. The zero-width joiner and non-joiner are kept, since they are part
+  of some names. Other invisible characters (variation selectors, for example)
+  are not removed, so two targets can still look alike.
+- A fetched URL is shown only when its host is certain. Credentials go
+  (everything up to the last `@` in the host part, the text before the first
+  `/`, `\`, `?` or `#`), and the URL is cut at the first `?` or `#`. When what
+  is left is not a plausible `host`, `host:port` or bracketed IPv6 address, or
+  an `@` sits after a `?` or `#` in the host part (`https://user:pa?ss@host/`),
+  the entry is only the scheme and `://…` (or `…` without a scheme): nothing
+  else of the URL is shown, and no guess at the host. A URL without a scheme
+  is read the same way, so `token:x-oauth-basic@github.com/o/r` shows
+  `github.com/o/r`. The path is kept as it is, `@` included, so a token
+  inside a path segment (`/reset/<token>`) is shown. A URL whose scheme is not
+  `http` or `https` (`data:`, `file:` and the like) shows only the scheme. A
+  backslash ends the host part, as browsers read it. Search queries are kept
+  as written.
+- Paths inside the session's first working directory are shown relative to it,
+  and the home directory is written `~` in paths and in command text, wherever
+  it starts a path: after a space, a quote, `=` or `:`, after an option glued
+  to it (`-I/home/you/include`) and after `scheme://`. It is not found as `$HOME`,
+  through a symlink, glued to a word that is not an option (`cd/home/you`), or
+  as the home directory of another machine, so a session recorded elsewhere and
+  replayed here keeps its absolute paths. A home directory that is not an
+  absolute path is not looked for.
+- Patches are never shown among commands, by a whitelist rather than by
+  reading the shell. A Codex shell script that may hold a patch (it names
+  `apply_patch` or `applypatch`, holds a `*** Begin Patch` line, or feeds a
+  heredoc and holds a patch line) is shown only in one of two exact shapes:
+  `apply_patch <<'EOF'` (or `<<"EOF"`) with the patch on the next lines and a
+  line `EOF` that ends the script, or `apply_patch '<patch>'` with the patch in
+  one single-quoted argument. Either may start with `cd <dir> && `, and
+  `applypatch` works the same. In these shapes the patched files are listed as
+  written, and the command, when there is a `cd`, is listed with the patch as
+  `…` (`cd src && apply_patch …`). Every other such script is listed as a
+  command cut before the first patch tool name, `<<`, `*** ` or quote, ending
+  with `… (rest of script not shown)`, and no file write is taken from it.
+  The text before the cut is kept only when it is plain (no `\`, `$`,
+  backquote or character outside printable ASCII); otherwise the entry is the
+  mark alone. So a patch followed by another command (`… EOF` then `cargo
+  test`) shows the mark instead of `cargo test`: commands may be missing from
+  an entry with the mark, but never from one without it.
+- File content written to a file any other way (`cat > .env <<EOF`, `echo ... >
+  file`) is part of the command and is shown. The Claude Code adapter does not
+  cut patch text from `Bash` commands.
+- Commands are not searched for secrets. A token passed as an argument or set in
+  an inline environment variable appears as written, up to the 160-character cut.
+
+The report never includes prompts, agent output or tool results, with or without
+`--audit`. A report with the trail holds command lines, paths and URLs, which can
+be private: read the audit section before you paste it somewhere public.
+
 - **Start and duration** run from the first prompt to the last event. A session
   with no timestamps shows `-` (`null` in JSON).
 - **Tool calls** counts the calls shown as tool calls in the event stream. A call
@@ -285,7 +371,8 @@ A file named on the command line that yields no events at all (empty, not a
 transcript, a corrupt `.zst`, or a session with no prompt or reply yet) is an
 error: `report` prints a message on stderr and exits with status 1.
 
-A report never includes prompts, messages or tool arguments. It does hold:
+Without `--audit`, a report never includes prompts, messages or tool arguments
+(with it, the audit trail above adds commands, paths and URLs). It does hold:
 
 - the **title**: the project directory name and, when the agent tool wrote one, its
   generated session title, which is a short summary of the first prompt;
@@ -436,6 +523,7 @@ it in public.
 | `&` | Show matching lines only, or all lines |
 | `f` | Follow the most recently active agent |
 | `c` | Switch the roster between agents and cost by agent type |
+| `t` | Gantt view in place of the graph: a bar per agent from its start to its end, or back |
 | `space` | Pause or resume a replay; pauses the demo into a replay |
 | `.` `,` | Step to the next or previous event (pauses first); not in a live session |
 | `{` `}` | Jump backwards or forwards by one twentieth of the session; not in a live session |
@@ -466,6 +554,44 @@ screen; panning by hand stops following, and holds until you select another agen
 Zoomed out, the graph lays out at most 96 nodes; in a larger session the selected
 agent and flagged agents come first. The graph panel needs 8 rows inside its border,
 so in a terminal under about 21 rows press `z` to show it full size.
+
+### Gantt view
+
+Press `t`, or start with `--gantt`, to swap the graph for a Gantt chart: one row per
+agent, subagents under the agent that spawned them, and a bar from when each started
+to when it finished (or to the current replay position while it is still running).
+An agent that finished and was later resumed shows `╌` for the time it was stopped.
+An agent keeps its 256 longest stops; past that the shortest are dropped, drawn and
+counted as running, and the row gets a `*` before its status glyph, explained in the
+legend: its bar and `RAN` are longer than the time it really ran, and the peak may
+be too high.
+It shows whether subagents really ran in parallel, which one a parent waited for, and
+where the time went. The panel title gives the peak: the most subagents active at
+the same moment, where an idle subagent counts only up to its last activity and a
+resumed one not while it was stopped. `RAN` beside each name is counted the same
+way. `t` again brings the graph back. The selection keys, the inspector and `z` work
+as in the graph; rows scroll with the selection. Rows nested deeper than four levels
+give their depth after the corner (`└5`).
+
+Status reads without colour: the glyph before each name is the one the roster uses
+(`●` running, `◌` idle, `✔` done, `✖` failed, `▲` flagged), a running bar is solid
+and ends in `▶`, a finished one is `▓`, a failed one is `▒` ending in `✖`, and an
+idle agent's bar turns to `░` after its last activity. An agent that ran for less
+than one column of time is a thin `▎`; it may share its column with a neighbour.
+Otherwise two bars that did not overlap in time never share a column.
+
+A long stretch with no events at all (at least five minutes, and at least a quarter
+of the time that stays on the axis) is cut down to a single `≈` column, as a replay
+skips dead time. The panel title gives the number of cuts and the total time cut,
+or only the total in a short form such as `≈13h40 cut` when the panel is narrow; it
+is dropped only when even that does not fit. The axis labels each `≈` with the time
+it cut where there is room, in a short form such as `1h05` when the full one does not
+fit, and leaves the marker alone when neither does. A label always touches its own `≈`
+and has a free cell on its other side, so it never reads as another cut's. Each
+stretch between two cuts has its own scale (a five-second stretch still gets a
+column), so compare widths only within one stretch; the ticks give elapsed time
+since the session started, in every stretch they fit in, and a stretch with room for
+only one tick also gives its end time at its right edge (`2:10:00┤`).
 
 ### Cost estimates
 
@@ -517,6 +643,7 @@ neonhive --demo --snapshot 20 --svg shot.svg               # one frame
 neonhive --demo --snapshot 14 --svg loop.svg --frames 30   # animated loop
 neonhive --demo --svg range.svg --from 30 --to 90          # 60 s of replay, animated
 neonhive --demo --snapshot 20 --captions                   # with a caption
+neonhive --demo --snapshot 20 --gantt                      # the Gantt view
 ```
 
 `--from` is another name for `--snapshot`; both count seconds of replay as you would
@@ -577,7 +704,6 @@ contributions. An adapter implements one trait; see
 Planned work is tracked as issues on the [roadmap board](https://github.com/users/juanpalopez/projects/5).
 
 - Adapters for more agent tools (Codex CLI is done; Gemini CLI and OpenCode are open)
-- Timeline view: which agents ran in parallel and where the time went
 - Audit trail: commands run and files touched, per agent
 - Zoom and pan for very wide swarms
 - Themes

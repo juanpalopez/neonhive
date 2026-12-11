@@ -6,6 +6,7 @@ mod compare;
 mod demo;
 mod event;
 mod fx;
+mod gantt;
 mod health;
 mod picker;
 mod pricing;
@@ -80,6 +81,10 @@ struct Args {
     /// Start with captions on: a plain-language line about each event.
     #[arg(long)]
     captions: bool,
+    /// Start in the Gantt view: a bar per agent on a time axis, in place of
+    /// the graph.
+    #[arg(long)]
+    gantt: bool,
     /// Start with the graph zoomed out: one-line nodes, every agent.
     #[arg(long)]
     zoom_out: bool,
@@ -102,6 +107,11 @@ enum Command {
         /// Print JSON instead of Markdown.
         #[arg(long)]
         json: bool,
+        /// Add the audit trail: commands run, paths read and written, URLs
+        /// fetched and web searches, per agent. Off by default: a command
+        /// can hold a secret, so read the section before sharing the report.
+        #[arg(long)]
+        audit: bool,
     },
     /// Print two sessions side by side as Markdown or JSON, with the difference
     /// (B minus A) in agents, tokens, estimated cost, duration, tool calls and
@@ -173,8 +183,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(Command::Watch { session, opts }) = &args.command {
         std::process::exit(watch_session(session.as_deref(), opts));
     }
-    if let Some(Command::Report { session, json }) = &args.command {
-        return report(session.as_deref(), *json);
+    if let Some(Command::Report {
+        session,
+        json,
+        audit,
+    }) = &args.command
+    {
+        return report(session.as_deref(), *json, *audit);
     }
     if let Some(Command::Compare { a, b, json }) = &args.command {
         return print(compare_text(a, b, *json, &all_sessions())?);
@@ -233,6 +248,7 @@ fn open(path: &Path, info: Option<&SessionInfo>, args: &Args) -> App {
     };
     let mut app = App::new(source(path), mode, &project, &title);
     app.captions = args.captions;
+    app.gantt.on = args.gantt;
     app.zoom(args.zoom_out);
     app.speed_idx = SPEEDS
         .iter()
@@ -246,7 +262,7 @@ fn open(path: &Path, info: Option<&SessionInfo>, args: &Args) -> App {
 const REPORT_SCAN: usize = 20;
 
 /// Prints a session report to stdout. No UI, no animation.
-fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
+fn report(session: Option<&Path>, json: bool, audit: bool) -> anyhow::Result<()> {
     let sessions = all_sessions();
     // A one-shot read: the file is taken as complete, last line included.
     let read = |p: &Path| source(p).poll_to_end();
@@ -279,10 +295,11 @@ fn report(session: Option<&Path>, json: bool) -> anyhow::Result<()> {
     let title = report_title(&path, info);
     let mut world = state::World::new(&title);
     report::load(&mut world, &events);
-    let text = if json {
-        report::json(&world)
-    } else {
-        report::markdown(&world)
+    let text = match (json, audit) {
+        (true, false) => report::json(&world),
+        (true, true) => report::json_with(&world, true),
+        (false, false) => report::markdown(&world),
+        (false, true) => report::markdown_with(&world, true),
     };
     print(text)
 }
@@ -449,6 +466,7 @@ fn run(term: &mut DefaultTerminal, args: &Args) -> anyhow::Result<()> {
     if args.demo {
         let mut app = demo();
         app.captions = args.captions;
+        app.gantt.on = args.gantt;
         app.zoom(args.zoom_out);
         view(term, app)?;
         return Ok(());
@@ -590,6 +608,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Flow {
         KeyCode::Char('&') => app.panes.filter = !app.panes.filter,
         KeyCode::Char('f') => app.follow = !app.follow,
         KeyCode::Char('c') => app.cost_view = !app.cost_view,
+        KeyCode::Char('t') => app.gantt.on = !app.gantt.on,
         KeyCode::Char(' ') => app.toggle_pause(),
         KeyCode::Char('.') => {
             app.step_forward();
@@ -686,6 +705,7 @@ fn snapshot(args: &Args, secs: f64) -> anyhow::Result<()> {
         open(path, None, args)
     };
     app.captions = args.captions;
+    app.gantt.on = args.gantt;
     app.zoom(args.zoom_out);
     if let Some(warning) = export_warning(args) {
         eprintln!("{warning}");
@@ -1372,6 +1392,29 @@ mod tests {
         typed(&mut app, ".,e");
         assert_eq!(app.panes.query, ".,e");
         assert!(app.captions);
+    }
+
+    #[test]
+    fn t_toggles_the_gantt_view_and_the_flag_starts_in_it() {
+        let mut app = demo_app();
+        assert!(!app.gantt.on);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(app.gantt.on);
+        // Selection keys move by chart row and the inspector follows.
+        app.selected = 0;
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected, gantt::rows(&app.world)[1].agent.order);
+        assert!(!app.follow);
+        // While typing a search it is just a character.
+        press(&mut app, KeyCode::Char('/'));
+        typed(&mut app, "t");
+        assert!(app.gantt.on);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(!app.gantt.on);
+        assert!(args(&["--demo", "--gantt"]).gantt);
+        assert!(args(&["--demo", "--snapshot", "5", "--gantt", "--svg", "x.svg"]).gantt);
+        assert!(!args(&["--demo"]).gantt);
     }
 
     #[test]
