@@ -29,6 +29,8 @@ your machine reports the same things as CI.
 
 If you change a workflow or a script, also run `scripts/lint-workflows.sh`. It runs
 `actionlint` and `shellcheck`, which you install first (`brew install actionlint shellcheck`).
+Pin every third-party action to a full commit SHA with the version in a comment
+(`uses: owner/name@<40 hex characters> # v1.2.3`); `scripts/check-action-pins.sh` checks it and needs no install.
 CI also checks that the crate still builds on the Rust version in `rust-version` (the `msrv` job).
 
 ## Pull request titles

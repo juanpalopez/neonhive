@@ -11,6 +11,7 @@ cargo test                                          # CI: test on ubuntu and mac
 cargo run -- --demo                                 # scripted synthetic swarm, needs no sessions
 cargo run -- --demo --snapshot 20 --size 140x40     # headless text frame (20 s into the demo)
 cargo run -- --demo --snapshot 20 --svg shot.svg    # same frame as SVG
+scripts/check-action-pins.sh                        # CI: lint (actions pinned to a commit SHA)
 scripts/check-branch-name.sh "$(git branch --show-current)"
 scripts/check-commit-messages.sh origin/main HEAD
 scripts/check-changelog.sh "feat: your title" origin/main HEAD
