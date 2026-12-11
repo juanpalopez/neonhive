@@ -28,7 +28,7 @@ while IFS= read -r hit; do
     echo "::error file=${file},line=${line},title=Unpinned action::'${ref}' is not pinned to a full commit SHA. Use owner/name@<40 hex characters> # vX.Y.Z."
     status=1
   fi
-done < <(grep -nE '^[[:space:]]*(-[[:space:]]*)?uses:' "$dir"/*.yml || true)
+done < <(grep -nHE '^[[:space:]]*(-[[:space:]]*)?uses:' "$dir"/*.yml || true)
 
 if [[ "$count" -eq 0 ]]; then
   echo "::error title=Action pins::No 'uses:' lines found in ${dir}; the check would pass on nothing."
