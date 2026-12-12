@@ -11,6 +11,7 @@ cargo test                                          # CI: test on ubuntu and mac
 cargo run -- --demo                                 # scripted synthetic swarm, needs no sessions
 cargo run -- --demo --snapshot 20 --size 140x40     # headless text frame (20 s into the demo)
 cargo run -- --demo --snapshot 20 --svg shot.svg    # same frame as SVG
+cargo run -- export --demo --html demo.html         # the demo as a self-contained HTML page
 scripts/check-action-pins.sh                        # CI: lint (actions pinned to a commit SHA)
 scripts/check-branch-name.sh "$(git branch --show-current)"
 scripts/check-commit-messages.sh origin/main HEAD
@@ -65,7 +66,7 @@ Tests do not show what the screen looks like. For any change to `ui`, `app` layo
 
 | Path | Role |
 | --- | --- |
-| `src/main.rs` | CLI flags, `report` subcommand, wiring |
+| `src/main.rs` | CLI flags, `report` and `export` subcommands, wiring |
 | `src/event.rs` | `Event` enum and the `Source` trait |
 | `src/claude.rs` | Claude Code adapter: parsing, tailing, session discovery |
 | `src/codex.rs` | Codex CLI adapter: rollout parsing (plain and `.zst`), tailing, subagent threads, session discovery |
@@ -80,6 +81,8 @@ Tests do not show what the screen looks like. For any change to `ui`, `app` layo
 | `src/ui/gantt.rs` | Drawing of the Gantt view shown in place of the graph (part of `ui`) |
 | `src/picker.rs` | Session list screen |
 | `src/report.rs` | `neonhive report`: Markdown or JSON summary, never prompts; `Summary` holds its session-level numbers |
+| `src/html.rs` | `neonhive export --html`: `World` and events in, one self-contained HTML page out, pure; embeds escaped JSON for the viewer |
+| `src/html/` | The export's `template.html`, `viewer.css` and `viewer.js`, compiled in with `include_str!`; the script only draws, with DOM calls and `textContent` |
 | `src/compare.rs` | `neonhive compare`: two report summaries side by side with differences, pure |
 | `src/watch.rs` | `neonhive watch`: alert logic (`Watcher`, `Idle`), pure and clock-free |
 | `src/svg.rs` | SVG export |

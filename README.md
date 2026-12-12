@@ -56,6 +56,7 @@ No Rust toolchain? Prebuilt binaries and Homebrew are on the way; see [Install](
 - **Stuck and loop detection.** Agents that repeat the exact same tool call in quick succession (polling with pauses between calls does not count), fail several calls in a row or go silent mid-task are flagged in orange on the graph, in the roster and in the inspector, which says why. Works in replay too.
 - **Session reports.** `neonhive report` prints a Markdown or JSON summary of a session: tokens by kind, estimated cost, an agent table, most used tools, failures and health flags. Paste it into a pull request or feed it to a script.
 - **Audit trail.** What each agent did on the machine: commands run, files read, files written or edited, URLs fetched and web searches. In the inspector (`AUDIT`, at the end; press `z` on the focused inspector for the whole list), and in `neonhive report --audit` when you ask for it. See [Session reports](#session-reports).
+- **A web page of a session.** `neonhive export --html FILE` writes one self-contained HTML file to open in any browser: totals in words, a chart of when each agent ran with a legend, the events with a filter, and the details of each agent on a click. No server, nothing fetched, no prompts. See [Sharing a session as a web page](#sharing-a-session-as-a-web-page).
 - **Session comparison.** `neonhive compare A B` puts two sessions side by side with the difference in agents, tokens, estimated cost, duration, tool calls and error rate: the same task with two prompts or two models. See [Comparing two sessions](#comparing-two-sessions).
 - **Watchdog.** `neonhive watch` follows a session with no UI and prints one line per alert: an agent failed, an agent is looping, erroring or stalled, or the session passed a token or cost budget. Exit codes make it usable in scripts and CI. See [Watching a session](#watching-a-session).
 
@@ -431,6 +432,57 @@ priced; `cost.unpriced_agents` counts agents on a model with no known price.
 `health` is `ok`, `looping`, `erroring` or `stalled`; `flags` lists the agents that
 are not `ok`. Labels are cut at 80 characters in JSON and 60 in Markdown, to keep
 the table readable.
+
+### Sharing a session as a web page
+
+`neonhive export` writes a session to one HTML file for people who do not use a
+terminal. Open it from disk in any browser; it needs no server and works offline.
+
+```sh
+neonhive export --html session.html                  # most recent session with events
+neonhive export path/to/session.jsonl --html s.html  # a specific session
+neonhive export --demo --html demo.html              # the synthetic demo, no sessions needed
+neonhive export --audit --html s.html                # add the audit trail
+```
+
+The session is the same one `neonhive report` would pick, read the same way. The
+page shows:
+
+- the session title and its totals in words: agents, tool calls, tool errors,
+  tokens, estimated cost, how long it lasted, failed and flagged agents;
+- a chart with one row per agent, subagents nested under the agent that started
+  them, and a bar from each agent's start to its finish on a shared time axis. A
+  gap with a dashed line is a pause (the agent finished and was resumed); failed
+  agents are striped and marked `✕`, flagged ones (looping, erroring, stalled) are
+  outlined and marked `⚠`, and every row says its status in words, so colour is
+  never the only signal. Stretches of five minutes or more with no events are
+  hatched; in this version they are drawn to scale;
+- every event in time order, with a filter box. Clicking an event selects its
+  agent and marks its time on the chart;
+- the details of the selected agent: status, health flag and why, when it ran,
+  estimated cost, tokens, models, tool calls by tool, errors and the agents it
+  started, and with `--audit` its audit trail.
+
+Rows and events are buttons: `tab` reaches them, arrow keys move between them, and
+`enter` selects. The page follows the system's light or dark setting and works in
+a narrow window.
+
+What the file holds is what a report holds: the session title, agent names and
+types, tool names, times, token counts, costs and health flags. Events are listed
+by kind only: a tool call shows the tool name, a message shows whom it went to, a
+prompt or a reply shows that it happened. No prompt, message, agent output, tool
+input or tool result is in the file. With `--audit` it also holds each agent's
+audit trail exactly as `report --audit` lists it (commands, paths, URLs, web
+searches), which can contain secrets: read it before you share the file. Names can
+still mention files or tasks, so look at any export before you post it.
+
+The file loads nothing: no script, font, image or stylesheet from anywhere, and its
+Content-Security-Policy tells the browser to block every request. Text from the
+session is only ever shown as text, never run as code. The same session gives the
+same bytes every time. The output file must end in `.html` or `.htm`, and
+neonhive refuses to write over a session transcript. The page itself is about
+33 KB; in the demo export (63 KB) each event adds about 55 bytes and each agent
+about 370, more with the longer agent ids of real sessions, plus the audit trail.
 
 ### Comparing two sessions
 
