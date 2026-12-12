@@ -10,11 +10,18 @@
   var events = Array.isArray(DATA.events) ? DATA.events : [];
   var totals = DATA.totals || {};
   var span = Math.max(0, Number(DATA.span_ms) || 0);
-  var byId = {};
-  agents.forEach(function (a, i) { byId[a.id] = i; });
 
-  var EVENT_LIMIT = 400;
-  var KIND_WORDS = {
+  // Every table that data is looked up in has no prototype, so an id, a
+  // status or a kind named like an Object property finds nothing. Events
+  // and parents name an agent by its position in `agents`, not by its id.
+  function table(o) {
+    var t = Object.create(null);
+    Object.keys(o).forEach(function (k) { t[k] = o[k]; });
+    return t;
+  }
+
+  var EVENT_STEP = 400;
+  var KIND_WORDS = table({
     spawn: "Started",
     done: "Finished",
     failed: "✕ Failed",
@@ -23,25 +30,30 @@
     error: "✕ Tool error",
     text: "Wrote text",
     prompt: "Prompt"
-  };
-  var STATUS_WORDS = { running: "still running", done: "finished", failed: "failed" };
-  var STATUS_ICONS = { running: "▶", done: "✓", failed: "✕" };
-  var HEALTH_WHY = {
+  });
+  var STATUS_WORDS = table({ running: "still running", done: "finished", failed: "failed" });
+  var STATUS_ICONS = table({ running: "▶", done: "✓", failed: "✕" });
+  var HEALTH_WHY = table({
     looping: "it made the same tool call several times in a row",
     erroring: "several tool calls in a row failed",
     stalled: "it went quiet for a long time while still running"
-  };
-  var AUDIT_TITLES = {
+  });
+  var AUDIT_TITLES = table({
     read: "Files read",
     write: "Files written",
     execute: "Commands run",
     network: "Network"
-  };
+  });
+  var MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December"];
 
-  var state = { agent: 0, event: -1, filter: "", onlySelected: false };
+  var state = { agent: 0, event: -1, filter: "", onlySelected: false, limit: EVENT_STEP, markerT: null };
   var rowButtons = [];
   var tracks = [];
   var markers = [];
+  var axisTrack = null;
+  var tickNodes = [];
+  var narrow = window.matchMedia ? window.matchMedia("(max-width: 900px)") : { matches: false };
 
   // ------------------------------------------------------------ helpers
 
@@ -130,9 +142,23 @@
   }
 
   function agentName(i) {
-    var a = agents[i];
+    var a = typeof i === "number" ? agents[i] : null;
     if (!a) return "unknown agent";
     return a.name || a.type || a.id;
+  }
+
+  // The same date and time for every reader: "1 January 2026 at 09:00 UTC".
+  function utcStamp(ms) {
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return "";
+    return d.getUTCDate() + " " + MONTHS[d.getUTCMonth()] + " " + d.getUTCFullYear() +
+      " at " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + " UTC";
+  }
+
+  // One tab stop for a list of buttons: the one at `at` is in the tab order,
+  // the others are reached with the arrow keys.
+  function setStop(list, at) {
+    list.forEach(function (b, k) { b.setAttribute("tabindex", k === at ? "0" : "-1"); });
   }
 
   function flagged(a) {
@@ -146,10 +172,8 @@
     document.getElementById("title").textContent = title;
     var when = document.getElementById("when");
     if (DATA.start_ms !== null && DATA.start_ms !== undefined) {
-      var d = new Date(DATA.start_ms);
-      var text = isNaN(d.getTime()) ? "" : "Started " + d.toLocaleString(undefined, {
-        year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit"
-      });
+      var stamp = utcStamp(DATA.start_ms);
+      var text = stamp ? "Started " + stamp : "";
       if (totals.duration_ms !== null && totals.duration_ms !== undefined) {
         text += (text ? ", " : "") + "lasted " + duration(totals.duration_ms);
       }
@@ -161,7 +185,9 @@
     var list = document.getElementById("totals");
     function item(strong, rest, cls) {
       var li = el("li", cls || "");
-      add(li, el("strong", "", strong), rest);
+      // A real space between the number and its words, for copy and for
+      // screen readers; a colon or comma follows its number directly.
+      add(li, el("strong", "", strong), (/^[:,.]/.test(rest) ? "" : " ") + rest);
       list.appendChild(li);
     }
     var n = Number(totals.agents || 0);
@@ -249,11 +275,14 @@
     var axis = el("div", "axis-row");
     axis.setAttribute("aria-hidden", "true");
     var axisName = el("div", "cell-name", "Agent · time since start");
-    var axisTrack = el("div", "track");
+    axisTrack = el("div", "track");
+    tickNodes = [];
     marks.forEach(function (t, i) {
       var tick = place(el("span", "tick", tickLabel(t)), t);
+      tick.setAttribute("data-t", String(t));
       if (i > 0 && pct(t) > 92) tick.className = "tick end";
       axisTrack.appendChild(tick);
+      tickNodes.push(tick);
     });
     add(axis, axisName, axisTrack);
     chart.appendChild(axis);
@@ -296,22 +325,49 @@
           " (" + duration(r[1] - r[0]) + ")");
         track.appendChild(bar);
       });
+      // Drawn at the end of the last bar; the track's right margin leaves
+      // room for it at the edge of the chart.
       var endText = (a.status === "failed" ? "✕" : "") + (flagged(a) ? "⚠" : "");
       if (endText && runs.length) {
         var end = runs[runs.length - 1][1];
-        var mark = place(el("span", "end-mark " + (a.status === "failed" ? "failed" : "flag"), endText), end);
-        if (pct(end) > 94) mark.style.transform = "translateX(-130%)";
-        track.appendChild(mark);
+        track.appendChild(place(el("span", "end-mark " + (a.status === "failed" ? "failed" : "flag"), endText), end));
       }
       add(row, name, track);
-      row.addEventListener("click", function () { selectAgent(i, false); });
+      row.addEventListener("click", function () { selectAgent(i, true); });
       row.addEventListener("keydown", function (e) { moveFocus(e, rowButtons, i); });
+      row.addEventListener("focus", function () { setStop(rowButtons, i); });
       chart.appendChild(row);
       rowButtons.push(row);
       tracks.push(track);
     });
+    setStop(rowButtons, state.agent);
+    layoutTicks();
+    drawMarker(state.markerT);
+    var count = document.getElementById("chart-count");
+    count.textContent = agents.length === 1 ? "Showing the 1 agent of this session." :
+      "Showing all " + num(agents.length) + " agents. The chart scrolls when they do not all fit.";
   }
 
+  // Hides a tick label that would overlap the one before it or run past the
+  // end of the axis. The first tick stays.
+  function layoutTicks() {
+    if (!axisTrack) return;
+    var width = axisTrack.clientWidth;
+    var edge = -Infinity;
+    tickNodes.forEach(function (tick, i) {
+      tick.style.visibility = "visible";
+      var w = tick.offsetWidth;
+      var x = (pct(Number(tick.getAttribute("data-t"))) / 100) * width;
+      var from = tick.className.indexOf("end") >= 0 ? x - w : x;
+      if (i > 0 && (from < edge + 6 || from + w > width + 1)) {
+        tick.style.visibility = "hidden";
+      } else {
+        edge = from + w;
+      }
+    });
+  }
+
+  // Arrow keys, Home and End move between the buttons of a list.
   function moveFocus(e, list, i) {
     var to = -1;
     if (e.key === "ArrowDown") to = i + 1;
@@ -321,12 +377,18 @@
     else return;
     e.preventDefault();
     to = Math.max(0, Math.min(list.length - 1, to));
-    if (list[to]) list[to].focus();
+    if (list[to]) {
+      setStop(list, to);
+      list[to].focus();
+    }
   }
 
+  // The marker for time `t` on every row, and its label below the ticks,
+  // kept inside the axis.
   function drawMarker(t) {
     markers.forEach(function (m) { if (m.parentNode) m.parentNode.removeChild(m); });
     markers = [];
+    state.markerT = t === undefined ? null : t;
     if (t === null || t === undefined) return;
     tracks.forEach(function (track, k) {
       var m = place(el("span", "marker"), t);
@@ -336,6 +398,10 @@
         var label = place(el("span", "marker-label", clock(t)), t);
         track.appendChild(label);
         markers.push(label);
+        var width = track.clientWidth;
+        var w = label.offsetWidth;
+        var x = (pct(t) / 100) * width - w / 2;
+        label.style.left = Math.max(0, Math.min(width - w, x)) + "px";
       }
     });
   }
@@ -343,27 +409,33 @@
   // ------------------------------------------------------------ events
 
   var searchText = events.map(function (e) {
-    var i = byId[e.a];
-    return (agentName(i) + " " + (KIND_WORDS[e.k] || e.k) + " " + e.l).toLowerCase();
+    return (agentName(e.a) + " " + (KIND_WORDS[e.k] || e.k) + " " + (e.l || "")).toLowerCase();
   });
 
-  function drawEvents() {
+  // The kind of an event, the detail it carries, and whose it is: each fact
+  // once.
+  function drawEvents(focusAt) {
     var list = document.getElementById("events");
     clear(list);
     var q = state.filter.trim().toLowerCase();
-    var only = state.onlySelected ? (agents[state.agent] || {}).id : null;
+    var only = state.onlySelected ? state.agent : null;
     var shown = 0;
     var matched = 0;
     var buttons = [];
+    var firstNew = -1;
     for (var i = 0; i < events.length; i++) {
       var e = events[i];
-      if (only !== null && only !== undefined && e.a !== only) continue;
+      if (only !== null && e.a !== only) continue;
       if (q && searchText[i].indexOf(q) < 0) continue;
       matched++;
-      if (shown >= EVENT_LIMIT) continue;
+      if (shown >= state.limit) continue;
+      if (shown === focusAt) firstNew = buttons.length;
       shown++;
       buttons.push(eventItem(list, e, i, buttons));
     }
+    var current = -1;
+    buttons.forEach(function (b, k) { if (b.getAttribute("aria-current") === "true") current = k; });
+    setStop(buttons, current >= 0 ? current : 0);
     var count = document.getElementById("event-count");
     if (events.length === 0) {
       count.textContent = "The transcript has no events to list.";
@@ -371,11 +443,24 @@
       count.textContent = "No event matches. " + plural(events.length, "event", "events") + " in all.";
     } else if (matched > shown) {
       count.textContent = "Showing the first " + num(shown) + " of " + plural(matched, "matching event", "matching events") +
-        " (" + num(events.length) + " in all). Type in the filter to narrow the list.";
+        " (" + num(events.length) + " in all).";
     } else if (matched < events.length) {
       count.textContent = "Showing " + plural(matched, "event", "events") + " of " + num(events.length) + ".";
     } else {
       count.textContent = "Showing all " + plural(matched, "event", "events") + ".";
+    }
+    var more = document.getElementById("more");
+    var moreBox = document.getElementById("more-box");
+    if (matched > shown) {
+      var next = Math.min(EVENT_STEP, matched - shown);
+      more.textContent = "Show " + num(next) + " more events (" + num(matched - shown) + " not shown)";
+      moreBox.hidden = false;
+    } else {
+      moreBox.hidden = true;
+    }
+    if (firstNew >= 0 && buttons[firstNew]) {
+      setStop(buttons, firstNew);
+      buttons[firstNew].focus();
     }
   }
 
@@ -384,22 +469,25 @@
     var b = el("button", "event");
     b.type = "button";
     if (i === state.event) b.setAttribute("aria-current", "true");
-    var who = byId[e.a];
-    add(b,
-      el("span", "time", clock(e.t)),
-      el("span", "kind " + e.k, KIND_WORDS[e.k] || e.k),
-      add(el("span", "what"), e.l, " ", el("span", "who", "· " + agentName(who))));
+    var detail = el("span", "what");
+    if (e.l) add(detail, e.l, " ");
+    add(detail, el("span", "who", (e.l ? "· " : "") + agentName(e.a)));
+    add(b, el("span", "time", clock(e.t)), el("span", "kind " + e.k, KIND_WORDS[e.k] || e.k), detail);
     var at = buttons.length;
     b.addEventListener("click", function () {
       state.event = i;
-      selectAgent(who, true);
-      drawMarker(e.t);
       var current = list.querySelectorAll("[aria-current]");
       for (var k = 0; k < current.length; k++) current[k].removeAttribute("aria-current");
       b.setAttribute("aria-current", "true");
-      if (state.onlySelected) drawEvents();
+      // Redraws the list when it shows only the selected agent; the button
+      // that had the focus is then a new one, so the focus is put back.
+      selectAgent(e.a, true);
+      drawMarker(e.t);
+      var now = list.querySelector("[aria-current]");
+      if (now && document.activeElement !== now) now.focus({ preventScroll: true });
     });
     b.addEventListener("keydown", function (ev) { moveFocus(ev, buttons, at); });
+    b.addEventListener("focus", function () { setStop(buttons, at); });
     li.appendChild(b);
     list.appendChild(li);
     return b;
@@ -418,7 +506,7 @@
     b.type = "button";
     b.addEventListener("click", function () {
       selectAgent(i, true);
-      if (rowButtons[i]) rowButtons[i].focus();
+      if (rowButtons[i]) rowButtons[i].focus({ preventScroll: true });
     });
     return b;
   }
@@ -433,12 +521,11 @@
       return;
     }
     box.appendChild(el("h3", "", agentName(i)));
-    var parent = byId[a.parent];
     var sub = el("p", "muted");
     if (a.parent === null || a.parent === undefined) {
       add(sub, "The main agent of the session (" + a.type + ").");
     } else {
-      add(sub, "Started by ", parent === undefined ? "an unknown agent" : agentLink(parent), ". Type: " + a.type + ".");
+      add(sub, "Started by ", agents[a.parent] ? agentLink(a.parent) : "an unknown agent", ". Type: " + a.type + ".");
     }
     box.appendChild(sub);
 
@@ -454,7 +541,7 @@
 
     var dl = el("dl", "facts");
     fact(dl, "Status", (STATUS_ICONS[a.status] || "") + " " + (STATUS_WORDS[a.status] || a.status) +
-      (flagged(a) || a.status === "failed" ? "" : ", no problems found"));
+      (flagged(a) || a.status === "failed" ? "" : ", not flagged"));
     var runs = Array.isArray(a.runs) ? a.runs : [];
     if (runs.length) {
       var ran = runs.reduce(function (n, r) { return n + Math.max(0, r[1] - r[0]); }, 0);
@@ -474,7 +561,7 @@
     fact(dl, "Tool calls", num(a.tool_calls));
     fact(dl, "Tool errors", num(a.errors));
     var kids = [];
-    agents.forEach(function (c, k) { if (c.parent === a.id) kids.push(k); });
+    agents.forEach(function (c, k) { if (k !== i && c.parent === i) kids.push(k); });
     if (kids.length) {
       var ul = el("ul", "plain-list");
       kids.forEach(function (k) { ul.appendChild(add(el("li"), agentLink(k))); });
@@ -535,15 +622,39 @@
 
   // ------------------------------------------------------------ selection
 
-  function selectAgent(i, scroll) {
-    if (!agents[i]) return;
+  // Scrolls the chart, not the page, so the row of `i` is in view below the
+  // sticky axis.
+  function revealRow(i) {
+    var chart = document.getElementById("chart");
+    var row = rowButtons[i];
+    if (!row) return;
+    var head = tracks.length ? axisTrack.parentNode.offsetHeight : 0;
+    var top = row.offsetTop - head;
+    var bottom = row.offsetTop + row.offsetHeight;
+    if (top < chart.scrollTop) chart.scrollTop = Math.max(0, top);
+    else if (bottom > chart.scrollTop + chart.clientHeight) chart.scrollTop = bottom - chart.clientHeight;
+  }
+
+  // `user` is true for a choice the reader made: the row is brought into view
+  // in the chart and, in a narrow window where the details sit below the
+  // chart, the details are brought into view too.
+  function selectAgent(i, user) {
+    if (typeof i !== "number" || !agents[i]) return;
     state.agent = i;
     rowButtons.forEach(function (b, k) { b.setAttribute("aria-pressed", k === i ? "true" : "false"); });
-    if (scroll && rowButtons[i] && rowButtons[i].scrollIntoView) {
-      rowButtons[i].scrollIntoView({ block: "nearest" });
-    }
+    setStop(rowButtons, i);
     drawInspector();
-    if (state.onlySelected) drawEvents();
+    if (user) {
+      revealRow(i);
+      if (narrow.matches) {
+        var box = document.getElementById("inspector-section");
+        if (box.scrollIntoView) box.scrollIntoView({ block: "nearest" });
+      }
+    }
+    if (state.onlySelected) {
+      state.limit = EVENT_STEP;
+      drawEvents();
+    }
   }
 
   function drawFooter() {
@@ -570,12 +681,28 @@
   var filter = document.getElementById("filter");
   filter.addEventListener("input", function () {
     state.filter = filter.value;
+    state.limit = EVENT_STEP;
     drawEvents();
   });
   var only = document.getElementById("only-selected");
   only.addEventListener("change", function () {
     state.onlySelected = only.checked;
+    state.limit = EVENT_STEP;
     drawEvents();
+  });
+  document.getElementById("more").addEventListener("click", function () {
+    var before = state.limit;
+    state.limit += EVENT_STEP;
+    drawEvents(before);
+  });
+  var pending = 0;
+  window.addEventListener("resize", function () {
+    if (pending) return;
+    pending = window.requestAnimationFrame(function () {
+      pending = 0;
+      layoutTicks();
+      drawMarker(state.markerT);
+    });
   });
   selectAgent(0, false);
   drawEvents();

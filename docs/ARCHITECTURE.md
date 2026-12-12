@@ -286,7 +286,10 @@ agent and tool name only (`html::label` says, per kind, what is left out). With
 --audit` writes. `src/html/viewer.js` only lays the JSON out; it builds the page
 with DOM calls and `textContent`. The JSON is escaped (`<`, `>`, `&`, `/`, U+2028,
 U+2029) so it cannot end its script element, and a Content-Security-Policy in the
-template blocks every request. Times are offsets from the session start, and the
+template blocks every request. Events and parents name an agent by its position in the agent list, not by its
+id, so no lookup in the page is keyed by data. Whether the event list counts an
+agent as finished follows `state::resumes`, the rule `World` resumes by. Times
+are offsets from the session start, and the
 demo export runs the script from a fixed start (`demo::fixed`), so the same
 events give the same bytes.
 

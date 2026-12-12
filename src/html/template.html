@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
@@ -26,6 +26,7 @@
       <p class="muted">One row per agent, with the agents it started nested below it. Select a row or a bar to see that agent's details.</p>
     </div>
     <div id="legend" class="legend" aria-label="Legend"></div>
+    <p id="chart-count" class="muted" aria-live="polite"></p>
     <div id="chart" class="chart"></div>
   </section>
   <section id="inspector-section" aria-labelledby="inspector-heading">
@@ -41,6 +42,7 @@
     </div>
     <p id="event-count" class="muted" aria-live="polite"></p>
     <ol id="events" class="events"></ol>
+    <p id="more-box" class="more" hidden><button id="more" type="button" class="more-button"></button></p>
   </section>
 </main>
 <footer id="about" class="muted"></footer>

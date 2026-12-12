@@ -51,7 +51,10 @@ The inspector in the UI always shows the trail, since it stays on your screen.
 
 `neonhive export --html FILE` writes one HTML file and nothing else; it never
 writes to a session file, and refuses an output name that does not end in
-`.html` or `.htm` or a file that is a session transcript. The page opens no
+`.html` or `.htm`, a symlink (so a link named `x.html` cannot send the write to
+a session file, existing or not yet created) or a file that is a session
+transcript. The page is written to a temporary file in the same directory and
+renamed over the output, so an existing file is never truncated in place. The page opens no
 connection: it references no external script, stylesheet, font or image, does
 not call `fetch` or open sockets, and carries a Content-Security-Policy
 (`default-src 'none'`, inline style and script only) so the browser blocks any

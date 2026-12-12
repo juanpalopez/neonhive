@@ -23,7 +23,7 @@
 use crate::event::{Event, Kind, ROOT};
 use crate::gantt;
 use crate::report;
-use crate::state::{Agent, World};
+use crate::state::{resumes, Agent, World};
 use crate::util::clean;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -33,7 +33,7 @@ const CSS: &str = include_str!("html/viewer.css");
 const JS: &str = include_str!("html/viewer.js");
 
 /// Version of the embedded JSON layout.
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 /// Longest agent name, as in `report --json`.
 const NAME_MAX: usize = 80;
 /// Longest tool name or agent type in a label.
@@ -136,98 +136,82 @@ impl EventKind {
     }
 }
 
-/// The short label of one event, its agent and its kind, or `None` for an
-/// event the list leaves out. Built only from the kind, agent names and
-/// types and tool names; never from a prompt, a message, agent text or tool
-/// input, which the events also carry:
+/// The short detail of one event, its agent and its kind, or `None` for an
+/// event the list leaves out. The viewer shows the kind in words and then
+/// this detail, so each fact appears once and the detail may be empty. Built
+/// only from the kind, agent names and types and tool names; never from a
+/// prompt, a message, agent text or tool input, which the events also carry:
 ///
-/// - `Spawn`: "started" and the agent type. The task label is the agent's
-///   name, shown next to every event anyway.
-/// - `Finish`: "finished" or "failed".
-/// - `Message`: "message to" and the recipient's name when it resolves to an
-///   agent, else "message sent". The summary is left out, and so is an
-///   unresolved recipient, which is free text.
+/// - `Spawn`: the agent type. The task label is the agent's name, shown next
+///   to every event anyway.
+/// - `Finish`: nothing; the kind says "finished" or "failed".
+/// - `Message`: "to" and the recipient's name when it resolves to an agent,
+///   else nothing. The summary is left out, and so is an unresolved
+///   recipient, which is free text.
 /// - `Tool`: the tool name. The display detail (a command, a path) is left
 ///   out; with `--audit` the inspector lists the trail instead.
-/// - `ToolError`: "tool error" and the name of the agent's last tool.
-/// - `Text`: "wrote text"; the text is left out.
-/// - `Prompt`: "received a prompt"; the prompt is left out.
+/// - `ToolError`: nothing. The event does not say which call failed.
+/// - `Text`, `Prompt`: nothing; the text is left out.
 /// - `Usage`: not listed.
-fn label<'a>(
-    world: &World,
-    kind: &'a Kind,
-    last_tool: &HashMap<&'a str, &'a str>,
-) -> Option<(&'a str, EventKind, String)> {
+fn label<'a>(world: &World, kind: &'a Kind) -> Option<(&'a str, EventKind, String)> {
     Some(match kind {
-        Kind::Spawn { id, agent_type, .. } => (
-            id.as_str(),
-            EventKind::Spawn,
-            format!("started ({})", clean(agent_type, WORD_MAX)),
-        ),
-        Kind::Finish { id, ok: true, .. } => (id.as_str(), EventKind::Done, "finished".into()),
-        Kind::Finish { id, ok: false, .. } => (id.as_str(), EventKind::Failed, "failed".into()),
+        Kind::Spawn { id, agent_type, .. } => {
+            (id.as_str(), EventKind::Spawn, clean(agent_type, WORD_MAX))
+        }
+        Kind::Finish { id, ok: true, .. } => (id.as_str(), EventKind::Done, String::new()),
+        Kind::Finish { id, ok: false, .. } => (id.as_str(), EventKind::Failed, String::new()),
         Kind::Message { from, to, .. } => {
             let text = match world.resolve(to).and_then(|t| world.agents.get(&t)) {
-                Some(a) => format!("message to {}", report::name_max(a, NAME_MAX)),
-                None => "message sent".into(),
+                Some(a) => format!("to {}", report::name_max(a, NAME_MAX)),
+                None => String::new(),
             };
             (from.as_str(), EventKind::Message, text)
         }
         Kind::Tool { agent, tool, .. } => (agent.as_str(), EventKind::Tool, clean(tool, WORD_MAX)),
-        Kind::ToolError { agent } => {
-            let text = match last_tool.get(agent.as_str()) {
-                Some(t) => format!("tool error ({})", clean(t, WORD_MAX)),
-                None => "tool error".into(),
-            };
-            (agent.as_str(), EventKind::Error, text)
-        }
-        Kind::Text { agent, .. } => (agent.as_str(), EventKind::Text, "wrote text".into()),
-        Kind::Prompt { agent, .. } => (
-            agent.as_str(),
-            EventKind::Prompt,
-            "received a prompt".into(),
-        ),
+        Kind::ToolError { agent } => (agent.as_str(), EventKind::Error, String::new()),
+        Kind::Text { agent, .. } => (agent.as_str(), EventKind::Text, String::new()),
+        Kind::Prompt { agent, .. } => (agent.as_str(), EventKind::Prompt, String::new()),
         Kind::Usage { .. } => return None,
     })
 }
 
-/// The event list, in time order (ties keep their order), with labels from
-/// [`label`] and each agent's tool calls by tool name.
+/// The event list, in time order (ties keep their order), with details from
+/// [`label`] and each agent's tool calls by tool name. An event names its
+/// agent by `index`, its position in the agent list.
 fn event_list<'a>(
     world: &World,
     events: &'a [Event],
     start: i64,
+    index: &HashMap<&str, usize>,
 ) -> (Vec<Value>, HashMap<&'a str, HashMap<&'a str, u64>>) {
     let mut sorted: Vec<&Event> = events.iter().collect();
     sorted.sort_by_key(|e| e.ts);
     let mut out = Vec::new();
-    let mut last_tool: HashMap<&str, &str> = HashMap::new();
     let mut tools: HashMap<&str, HashMap<&str, u64>> = HashMap::new();
     // Agents that finished and have not acted since: a repeated finish is
-    // not listed, as `World::apply` ignores it.
+    // not listed, as `World::apply` ignores it. What counts as acting is
+    // `state::resumes`, the rule `World` resumes by.
     let mut finished: HashSet<&str> = HashSet::new();
     for e in sorted {
-        let Some((agent, kind, text)) = label(world, &e.kind, &last_tool) else {
+        if let Some(id) = resumes(&e.kind) {
+            finished.remove(id);
+        }
+        let Some((agent, kind, text)) = label(world, &e.kind) else {
             continue;
         };
-        if !world.agents.contains_key(agent) {
+        let Some(&at) = index.get(agent) else {
             continue;
-        }
+        };
         match &e.kind {
             Kind::Finish { .. } if !finished.insert(agent) => continue,
             Kind::Tool { tool, .. } => {
-                last_tool.insert(agent, tool.as_str());
                 *tools.entry(agent).or_default().entry(tool).or_insert(0) += 1;
-                finished.remove(agent);
-            }
-            Kind::Message { .. } | Kind::Text { .. } => {
-                finished.remove(agent);
             }
             _ => {}
         }
         out.push(json!({
             "t": off(e.ts, start),
-            "a": agent,
+            "a": at,
             "k": kind.name(),
             "l": text,
         }));
@@ -248,21 +232,27 @@ fn tokens_json(a: &Agent) -> Value {
 /// The JSON the viewer draws. See the README for its fields.
 pub fn data(world: &World, events: &[Event], audit: bool) -> Value {
     let (start, end) = gantt::span(events, world);
-    let (event_rows, tool_use) = event_list(world, events, start);
     let rows = gantt::rows(world);
+    let index: HashMap<&str, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (row.agent.id.as_str(), i))
+        .collect();
+    let (event_rows, tool_use) = event_list(world, events, start, &index);
     let agents: Vec<Value> = rows
         .iter()
         .map(|row| {
             let a = row.agent;
+            // The parent's position in this list, the main agent's own for a
+            // parent that never had a record.
             let parent = if a.id == ROOT {
                 None
             } else {
-                Some(
-                    a.parent
-                        .as_deref()
-                        .filter(|p| *p != a.id && world.agents.contains_key(*p))
-                        .unwrap_or(ROOT),
-                )
+                a.parent
+                    .as_deref()
+                    .filter(|p| *p != a.id)
+                    .and_then(|p| index.get(p))
+                    .or_else(|| index.get(ROOT))
             };
             let runs: Vec<[i64; 2]> = gantt::runs(a, start, end)
                 .into_iter()
@@ -277,16 +267,18 @@ pub fn data(world: &World, events: &[Event], audit: bool) -> Value {
                 .into_iter()
                 .map(|(t, n)| json!([clean(t, WORD_MAX), n]))
                 .collect();
-            let mut models: Vec<&str> = a
+            // Cleaned and cut before sorting, so two names that read the same
+            // once cleaned are listed once.
+            let mut models: Vec<String> = a
                 .by_model
                 .iter()
-                .map(|(m, _)| m.as_str())
+                .map(|(m, _)| clean(m, WORD_MAX))
                 .filter(|m| !m.is_empty())
                 .collect();
             models.sort_unstable();
             models.dedup();
             let mut v = json!({
-                "id": a.id,
+                "id": clean(&a.id, NAME_MAX),
                 "name": report::name_max(a, NAME_MAX),
                 "type": clean(&a.agent_type, WORD_MAX),
                 "parent": parent,
@@ -483,6 +475,8 @@ mod tests {
             page(&session(), true),
             render(&build(&demo), &demo, true),
         ] {
+            // Compared in lower case: HTML and URL schemes ignore case.
+            let out = out.to_ascii_lowercase();
             for bad in [
                 "http://",
                 "https://",
@@ -492,19 +486,27 @@ mod tests {
                 "@import",
                 "url(",
                 "fetch",
-                "XMLHttpRequest",
-                "WebSocket",
-                "EventSource",
-                "sendBeacon",
+                "xmlhttprequest",
+                "websocket",
+                "eventsource",
+                "sendbeacon",
                 "import(",
                 "<link",
                 "<iframe",
                 "<object",
                 "<embed",
                 "<img",
+                "<a ",
+                "<form",
+                "<base",
+                "new image",
+                "window.open",
+                "location",
+                "srcdoc",
                 " src=",
                 " href=",
                 " action=",
+                " formaction=",
             ] {
                 assert!(!out.contains(bad), "page contains {bad:?}");
             }
@@ -515,44 +517,134 @@ mod tests {
     fn page_sets_a_content_security_policy_that_blocks_the_network() {
         let out = page(&session(), false);
         let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
-                   style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; \
+                   style-src 'unsafe-inline'; script-src 'unsafe-inline'; \
                    base-uri 'none'; form-action 'none'\">";
         assert!(out.contains(csp), "missing CSP");
+        assert!(
+            !out.contains("img-src"),
+            "nothing in the page loads an image"
+        );
         // Before anything else the browser would load or run.
         let at = out.find(csp).unwrap();
         assert!(at < out.find("<style").unwrap() && at < out.find("<script").unwrap());
         assert_eq!(out.matches("http-equiv").count(), 1);
     }
 
+    /// A tripwire, not a proof: it catches the plain ways of turning text
+    /// into markup, code or a navigation, and the obvious ways of hiding one.
+    /// What keeps the page safe is that the viewer only ever calls
+    /// `textContent`, `createElement`, `createTextNode` and `setAttribute`
+    /// with a fixed name, and the Content-Security-Policy.
     #[test]
     fn viewer_never_turns_text_into_markup_or_code() {
         for part in code_parts() {
+            let lower = part.to_ascii_lowercase();
             for bad in [
-                "innerHTML",
-                "outerHTML",
-                "insertAdjacentHTML",
+                "innerhtml",
+                "outerhtml",
+                "insertadjacenthtml",
                 "document.write",
                 "eval(",
-                "new Function",
-                "Function(",
-                "setTimeout(\"",
-                "setTimeout('",
-                "setInterval(",
-                "createContextualFragment",
-                "DOMParser",
+                "new function",
+                "settimeout(\"",
+                "settimeout('",
+                "settimeout(",
+                "setinterval(",
+                "createcontextualfragment",
+                "domparser",
                 "srcdoc",
                 ".href",
                 ".src",
-                "setAttribute(\"on",
-                "setAttribute('on",
-                "setAttribute(\"style",
-                "setAttribute(\"href",
-                "setAttribute(\"src",
+                "location",
+                "window.open",
+                "<a ",
+                "<form",
+                "new image",
+                "globalthis",
+                "window[",
+                "document[",
+                "this[",
+                "reflect.",
+                "import(",
+                "setattribute(\"on",
+                "setattribute('on",
+                "setattribute(\"style",
+                "setattribute(\"href",
+                "setattribute(\"src",
+                "setattributens",
+                "setattributenode",
+                "attributes[",
+                "dangerouslyset",
             ] {
-                assert!(!part.contains(bad), "viewer code contains {bad:?}");
+                assert!(!lower.contains(bad), "viewer code contains {bad:?}");
             }
+            // "Function(" as a constructor; `function (` with a space is not.
+            assert!(!part.contains("Function("), "viewer code builds code");
         }
         assert!(JS.contains("textContent"));
+    }
+
+    /// Names of a dangerous property or attribute assembled from pieces are
+    /// out of reach of a text scan, so this refuses the shapes they need: a
+    /// property read with a quoted name, a computed attribute name, and a
+    /// string literal that is a piece of such a name.
+    #[test]
+    fn viewer_builds_no_property_names_from_pieces() {
+        let bytes = JS.as_bytes();
+        for (at, &c) in bytes.iter().enumerate() {
+            // `x["name"]` or `x['name']`; an array literal follows `(`, `,`,
+            // `=`, `:` or `return`, never an identifier or a closing bracket.
+            if c == b'[' && at > 0 {
+                let prev = bytes[at - 1];
+                let next = bytes.get(at + 1).copied().unwrap_or(b' ');
+                let access = prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b']' | b')');
+                assert!(
+                    !(access && matches!(next, b'"' | b'\'' | b'`')),
+                    "property read with a quoted name near byte {at}"
+                );
+            }
+        }
+        // Every `setAttribute` names its attribute with a literal from a
+        // short list; none is computed.
+        let allowed = [
+            "aria-pressed",
+            "aria-hidden",
+            "aria-current",
+            "tabindex",
+            "title",
+            "data-t",
+        ];
+        let mut seen = 0;
+        for piece in JS.split("setAttribute(").skip(1) {
+            let name = piece
+                .strip_prefix('"')
+                .and_then(|p| p.split('"').next())
+                .expect("setAttribute takes a literal name");
+            assert!(allowed.contains(&name), "setAttribute({name:?})");
+            seen += 1;
+        }
+        assert!(seen > 3);
+        // No string literal that is the start or end of a risky name.
+        let lower = JS.to_ascii_lowercase();
+        for piece in [
+            "\"inner\"",
+            "\"outer\"",
+            "\"html\"",
+            "\"src\"",
+            "\"href\"",
+            "\"srcdoc\"",
+            "\"on\"",
+            "\"onclick\"",
+            "\"style\"",
+            "\"location\"",
+            "\"eval\"",
+            "\"function\"",
+            "\"constructor\"",
+            "\"__proto__\"",
+            "\"prototype\"",
+        ] {
+            assert!(!lower.contains(piece), "viewer holds the literal {piece}");
+        }
     }
 
     #[test]
@@ -630,29 +722,33 @@ mod tests {
         let out = page(&session(), false);
         assert!(!out.contains("SECRET"), "{out}");
         let v = embedded(&out);
+        // Agents by position: main, a1, a2.
+        let ids = ["main", "a1", "a2"];
         let list: Vec<(String, String, String)> = v["events"]
             .as_array()
             .unwrap()
             .iter()
             .map(|e| {
                 let s = |k: &str| e[k].as_str().unwrap().to_string();
-                (s("a"), s("k"), s("l"))
+                let at = e["a"].as_u64().unwrap() as usize;
+                (ids[at].to_string(), s("k"), s("l"))
             })
             .collect();
+        // Each fact once: the kind is its own field, the detail adds to it.
         let want = [
-            ("main", "prompt", "received a prompt"),
-            ("a1", "spawn", "started (explorer)"),
-            ("a2", "spawn", "started (worker)"),
-            ("a2", "prompt", "received a prompt"),
+            ("main", "prompt", ""),
+            ("a1", "spawn", "explorer"),
+            ("a2", "spawn", "worker"),
+            ("a2", "prompt", ""),
             ("a1", "tool", "Bash"),
-            ("a1", "error", "tool error (Bash)"),
-            ("a1", "text", "wrote text"),
-            ("a1", "message", "message to Fix it"),
-            ("a1", "message", "message sent"),
-            ("a2", "failed", "failed"),
-            ("a1", "done", "finished"),
+            ("a1", "error", ""),
+            ("a1", "text", ""),
+            ("a1", "message", "to Fix it"),
+            ("a1", "message", ""),
+            ("a2", "failed", ""),
+            ("a1", "done", ""),
             ("a1", "tool", "Read"),
-            ("a1", "done", "finished"),
+            ("a1", "done", ""),
         ];
         let want: Vec<(String, String, String)> = want
             .iter()
@@ -702,8 +798,11 @@ mod tests {
         let agents = v["agents"].as_array().unwrap();
         let ids: Vec<&str> = agents.iter().map(|a| a["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["main", "a1", "a2"]);
+        // A parent is its position in the list.
         assert_eq!(agents[0]["parent"], Value::Null);
-        assert_eq!(agents[2]["parent"], "a1");
+        assert_eq!(agents[1]["parent"], 0);
+        assert_eq!(agents[2]["parent"], 1);
+        assert_eq!(v["schema"], 2);
         assert_eq!(agents[2]["depth"], 2);
         assert_eq!(agents[2]["status"], "failed");
         assert_eq!(agents[1]["status"], "done");
@@ -739,6 +838,117 @@ mod tests {
         assert_eq!(v["agents"][1]["health"], "looping");
         assert_eq!(v["agents"][1]["reason"], "loop: Bash x4");
         assert_eq!(v["agents"][0]["reason"], Value::Null);
+    }
+
+    /// The event list must agree with the chart about how an agent ended.
+    #[test]
+    fn a_failure_after_a_usage_only_line_is_listed() {
+        let usage = Kind::Usage {
+            agent: "a1".into(),
+            tokens: Tokens {
+                input: 10,
+                ..Tokens::default()
+            },
+            model: "claude-opus-5-5".into(),
+        };
+        let events = vec![
+            ev(10_000, spawn("a1", ROOT, "worker", "Job")),
+            ev(20_000, finish("a1", true)),
+            ev(30_000, usage),
+            ev(40_000, finish("a1", false)),
+        ];
+        let w = build(&events);
+        assert_eq!(w.agents["a1"].status, crate::state::Status::Failed);
+        let v = embedded(&render(&w, &events, false));
+        assert_eq!(v["agents"][1]["status"], "failed");
+        let kinds: Vec<&str> = v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["k"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["spawn", "done", "failed"]);
+        // A late tool error is not a resume: the second finish stays unlisted.
+        let events = vec![
+            ev(10_000, spawn("a1", ROOT, "worker", "Job")),
+            ev(20_000, finish("a1", true)),
+            ev(30_000, Kind::ToolError { agent: "a1".into() }),
+            ev(40_000, finish("a1", false)),
+        ];
+        let v = embedded(&render(&build(&events), &events, false));
+        assert_eq!(v["agents"][1]["status"], "done");
+        assert_eq!(v["events"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn long_and_odd_model_names_and_ids_are_cleaned() {
+        let hostile = format!("m\u{0}\nx\u{202e}{}", "z".repeat(100_000));
+        let tokens = Tokens {
+            input: 5,
+            ..Tokens::default()
+        };
+        let usage = |model: &str| Kind::Usage {
+            agent: "a1".into(),
+            tokens,
+            model: model.into(),
+        };
+        let id = format!("id\n\u{202e}{}", "i".repeat(10_000));
+        let events = vec![
+            ev(1_000, spawn(&id, ROOT, "worker", "Job")),
+            ev(1_100, spawn("a1", ROOT, "worker", "Job")),
+            ev(2_000, usage(&hostile)),
+            ev(2_100, usage(&format!("{hostile}!"))),
+            ev(2_200, usage("claude-opus-5-5")),
+        ];
+        let out = page(&events, false);
+        assert!(out.len() < 100_000, "{} bytes", out.len());
+        let v = embedded(&out);
+        for a in v["agents"].as_array().unwrap() {
+            let id = a["id"].as_str().unwrap();
+            assert!(id.chars().count() <= NAME_MAX, "{}", id.len());
+            assert!(!id.contains(['\n', '\u{0}', '\u{202e}']));
+        }
+        let models: Vec<&str> = v["agents"][2]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap())
+            .collect();
+        // The two long names read the same once cut, so they are listed once.
+        assert_eq!(models.len(), 2, "{models:?}");
+        for m in &models {
+            assert!(m.chars().count() <= WORD_MAX, "{}", m.len());
+            assert!(!m.contains(['\n', '\u{0}', '\u{202e}']));
+        }
+        assert!(models.contains(&"claude-opus-5-5"));
+        assert!(models.iter().any(|m| m.starts_with("m x")), "{models:?}");
+    }
+
+    #[test]
+    fn agents_named_like_object_properties_are_embedded_by_position() {
+        let events = vec![
+            ev(1_000, spawn("__proto__", ROOT, "worker", "Proto")),
+            ev(1_100, spawn("constructor", "__proto__", "worker", "Ctor")),
+            ev(1_200, tool("__proto__", "Read", "", Audit::default())),
+            ev(1_300, tool("constructor", "toString", "", Audit::default())),
+            ev(1_400, finish("constructor", true)),
+        ];
+        let v = embedded(&page(&events, false));
+        let agents = v["agents"].as_array().unwrap();
+        let ids: Vec<&str> = agents.iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["main", "__proto__", "constructor"]);
+        assert_eq!(agents[2]["parent"], 1);
+        // Events name agents by position, so a lookup by id never happens.
+        let who: Vec<u64> = v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["a"].as_u64().unwrap())
+            .collect();
+        assert_eq!(who, [1, 2, 1, 2, 2]);
+        // The tables the viewer looks data up in have no prototype.
+        assert!(JS.contains("Object.create(null)"));
+        assert!(!JS.contains("= {};"), "an object literal used as a table");
     }
 
     #[test]

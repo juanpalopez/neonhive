@@ -24,6 +24,24 @@ const LOG_CAP: usize = 10_000;
 /// agent, 140 KB at worst, however long the session runs.
 pub const AUDIT_CAP: usize = 50;
 
+/// The agent a finished agent would be resumed by `kind`: the one that acts
+/// in it (a tool call, a message it sends, text, usage), or `None` for events
+/// that leave a finished agent finished (a spawn, a finish, a late tool
+/// error, a prompt). [`World::apply`] resumes through `World::touch`; the
+/// test `resumes_matches_what_apply_does` keeps the two in step, so a reader
+/// of the event stream (the HTML export) can use this instead of its own list.
+pub fn resumes(kind: &Kind) -> Option<&str> {
+    match kind {
+        Kind::Message { from: id, .. }
+        | Kind::Tool { agent: id, .. }
+        | Kind::Usage { agent: id, .. }
+        | Kind::Text { agent: id, .. } => Some(id),
+        Kind::Spawn { .. } | Kind::Finish { .. } | Kind::ToolError { .. } | Kind::Prompt { .. } => {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
     Running,
@@ -1059,6 +1077,57 @@ mod tests {
         assert_eq!(w.agents["a1"].status, Status::Running);
         assert_eq!(w.agents["a1"].finished_ts, None);
         assert_eq!(w.agents["a1"].pauses, [(20, 40)]);
+    }
+
+    #[test]
+    fn resumes_matches_what_apply_does() {
+        let kinds = [
+            spawn("a1", ROOT),
+            tool("a1"),
+            Kind::ToolError { agent: "a1".into() },
+            Kind::Message {
+                from: "a1".into(),
+                to: "main".into(),
+                summary: String::new(),
+            },
+            Kind::Text {
+                agent: "a1".into(),
+                text: String::new(),
+            },
+            Kind::Prompt {
+                agent: "a1".into(),
+                text: String::new(),
+            },
+            Kind::Usage {
+                agent: "a1".into(),
+                tokens: Tokens::default(),
+                model: String::new(),
+            },
+            Kind::Finish {
+                id: "a1".into(),
+                ok: true,
+                tokens: None,
+            },
+        ];
+        for kind in kinds {
+            let mut w = World::new("proj");
+            w.apply(&ev(10, spawn("a1", ROOT)), false);
+            w.apply(
+                &ev(
+                    20,
+                    Kind::Finish {
+                        id: "a1".into(),
+                        ok: true,
+                        tokens: None,
+                    },
+                ),
+                false,
+            );
+            assert_eq!(w.agents["a1"].status, Status::Done);
+            w.apply(&ev(30, kind.clone()), false);
+            let resumed = w.agents["a1"].status == Status::Running;
+            assert_eq!(resumes(&kind) == Some("a1"), resumed, "{kind:?}");
+        }
     }
 
     #[test]

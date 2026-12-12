@@ -463,8 +463,11 @@ page shows:
   estimated cost, tokens, models, tool calls by tool, errors and the agents it
   started, and with `--audit` its audit trail.
 
-Rows and events are buttons: `tab` reaches them, arrow keys move between them, and
-`enter` selects. The page follows the system's light or dark setting and works in
+The chart and the event list are each one tab stop: arrow keys, `home` and `end`
+move within them, and `enter` or `space` selects. The chart scrolls on its own
+(its header stays in view) and the event list shows 400 events at a time with a
+button for the next batch. The start time is written in UTC, so the same file
+reads the same everywhere. The page follows the system's light or dark setting and works in
 a narrow window.
 
 What the file holds is what a report holds: the session title, agent names and
@@ -480,7 +483,9 @@ The file loads nothing: no script, font, image or stylesheet from anywhere, and 
 Content-Security-Policy tells the browser to block every request. Text from the
 session is only ever shown as text, never run as code. The same session gives the
 same bytes every time. The output file must end in `.html` or `.htm`, and
-neonhive refuses to write over a session transcript. The page itself is about
+neonhive refuses a symlink as the output and to write over a session transcript;
+the page is written to a temporary file next to it and renamed into place, so an
+existing file is never truncated in place. The page itself is about
 33 KB; in the demo export (63 KB) each event adds about 55 bytes and each agent
 about 370, more with the longer agent ids of real sessions, plus the audit trail.
 
