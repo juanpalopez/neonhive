@@ -390,13 +390,40 @@ fn write_export(
     let mut world = state::World::new(title);
     report::load(&mut world, events);
     let page = html::render(&world, events, audit);
-    std::fs::write(html, &page)
+    replace_file(html, page.as_bytes())
         .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", html.display()))?;
     Ok(page.len())
 }
 
+/// Writes `bytes` to `path` without ever truncating an existing file in
+/// place: they go to a new temporary file in the same directory, which is
+/// then renamed over `path`. A rename replaces a symlink itself and never
+/// follows it, so even a link that appears after [`check_export_path`] cannot
+/// send the write to another file. The temporary file is removed on error.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // `create_new` fails on any existing entry, a symlink included.
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.flush()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Refuses an output path that could be a session transcript: the name must
-/// end in `.html` or `.htm`, and an existing file there must not be one
+/// end in `.html` or `.htm`, it must not be a symlink (whatever it points
+/// to, or does not point to yet), and an existing file there must not be one
 /// that an adapter reads events from. Writing a session file is never
 /// allowed (see SECURITY.md).
 fn check_export_path(path: &Path) -> anyhow::Result<()> {
@@ -409,7 +436,15 @@ fn check_export_path(path: &Path) -> anyhow::Result<()> {
         "the output file must end in .html or .htm: {}",
         path.display()
     );
-    anyhow::ensure!(!path.is_dir(), "{} is a directory", path.display());
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        anyhow::ensure!(
+            !meta.file_type().is_symlink(),
+            "{} is a symlink; refusing to write through it",
+            path.display()
+        );
+        anyhow::ensure!(!meta.is_dir(), "{} is a directory", path.display());
+        anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    }
     if path.is_file() {
         anyhow::ensure!(
             source(path).poll_to_end().is_empty(),
@@ -1271,6 +1306,72 @@ mod tests {
         let page = std::fs::read_to_string(&out).unwrap();
         assert!(page.starts_with("<!DOCTYPE html>") && !page.contains("\"hi\""));
         assert_eq!(std::fs::read(&session).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_refuses_symlinks_and_replaces_pages_by_rename() {
+        use std::os::unix::fs::symlink;
+        let dir = Scratch::new("export-link");
+        let events = demo::fixed(7, 10);
+        // A bookkeeping file that no adapter reads events from: the old
+        // check would have let a write through a link reach it.
+        let target = dir.file("p.meta.json", &["{\"agentType\":\"x\"}".to_string()]);
+        let before = std::fs::read(&target).unwrap();
+        let link = dir.0.join("meta.html");
+        symlink(&target, &link).unwrap();
+        for audit in [false, true] {
+            let e = write_export(&link, "t", &events, audit).unwrap_err();
+            assert!(e.to_string().contains("symlink"), "{e}");
+            let e = export(None, true, &link, audit).unwrap_err();
+            assert!(e.to_string().contains("symlink"), "{e}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // A link to a directory, and a link that points at nothing yet.
+        let to_dir = dir.0.join("dirlink.html");
+        symlink(&dir.0, &to_dir).unwrap();
+        assert!(write_export(&to_dir, "t", &events, false).is_err());
+        let ghost = dir.0.join("ghost.jsonl");
+        let dangling = dir.0.join("dangling.html");
+        symlink(&ghost, &dangling).unwrap();
+        let e = write_export(&dangling, "t", &events, false).unwrap_err();
+        assert!(e.to_string().contains("symlink"), "{e}");
+        assert!(!ghost.exists(), "the link target was created");
+        // An existing page is replaced, as a new file, with no temporary
+        // file left behind.
+        let out = dir.file("old.html", &["<p>old</p>".to_string()]);
+        write_export(&out, "t", &events, false).unwrap();
+        let page = std::fs::read_to_string(&out).unwrap();
+        assert!(page.starts_with("<!DOCTYPE html>"), "{page}");
+        let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        // A failed write leaves no temporary file either.
+        let missing = dir.0.join("no-such-dir").join("x.html");
+        assert!(write_export(&missing, "t", &events, false).is_err());
+        assert!(!dir.0.join("no-such-dir").exists());
+    }
+
+    #[test]
+    fn replace_file_cleans_up_when_the_rename_fails() {
+        let dir = Scratch::new("export-rename");
+        // A non-empty directory cannot be renamed over, so the rename fails
+        // after the temporary file was written.
+        let target = dir.0.join("t.html");
+        std::fs::create_dir_all(target.join("inner")).unwrap();
+        assert!(replace_file(&target, b"x").is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("t.html")]);
     }
 
     #[test]
