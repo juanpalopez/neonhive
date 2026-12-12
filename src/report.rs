@@ -42,7 +42,7 @@ pub fn load(world: &mut World, events: &[Event]) {
     world.sweep_health();
 }
 
-fn status_name(s: Status) -> &'static str {
+pub(crate) fn status_name(s: Status) -> &'static str {
     match s {
         Status::Running => "running",
         Status::Done => "done",
@@ -82,7 +82,7 @@ fn tree(w: &World) -> Vec<(&Agent, usize)> {
 
 /// When the session started: the earliest agent start. `None` when no event
 /// carried a time.
-fn start_ms(w: &World) -> Option<i64> {
+pub(crate) fn start_ms(w: &World) -> Option<i64> {
     w.agents
         .values()
         .map(|a| a.spawned_ts)
@@ -91,20 +91,20 @@ fn start_ms(w: &World) -> Option<i64> {
 }
 
 /// Measured from the session start only; never from 0.
-fn session_duration_ms(w: &World) -> Option<i64> {
+pub(crate) fn session_duration_ms(w: &World) -> Option<i64> {
     start_ms(w).map(|s| (w.now_ts - s).max(0))
 }
 
 /// When the agent started. An agent with no activity of its own (a root whose
 /// transcript is empty) has no start time; the session start stands in.
-fn agent_start_ms(w: &World, a: &Agent) -> Option<i64> {
+pub(crate) fn agent_start_ms(w: &World, a: &Agent) -> Option<i64> {
     match a.spawned_ts {
         0 => start_ms(w),
         t => Some(t),
     }
 }
 
-fn duration_ms(w: &World, a: &Agent) -> Option<i64> {
+pub(crate) fn duration_ms(w: &World, a: &Agent) -> Option<i64> {
     agent_start_ms(w, a).map(|s| (a.finished_ts.unwrap_or(w.now_ts) - s).max(0))
 }
 
@@ -112,13 +112,13 @@ fn duration_ms(w: &World, a: &Agent) -> Option<i64> {
 /// nothing could be priced, and `lower_bound` is set when `usd` is a number
 /// that leaves out agents that could not be priced. With no number there is
 /// nothing to bound, so `lower_bound` is false and `unpriced` tells why.
-struct SessionCost {
-    usd: Option<f64>,
-    lower_bound: bool,
-    unpriced: usize,
+pub(crate) struct SessionCost {
+    pub(crate) usd: Option<f64>,
+    pub(crate) lower_bound: bool,
+    pub(crate) unpriced: usize,
 }
 
-fn session_cost(w: &World) -> SessionCost {
+pub(crate) fn session_cost(w: &World) -> SessionCost {
     let s = w.cost_summary();
     SessionCost {
         usd: (s.total() > 0.0 || s.unpriced == 0).then(|| s.total()),
@@ -133,7 +133,7 @@ pub(crate) fn usd_json(usd: Option<f64>) -> Option<f64> {
     usd.map(|u| (u * 1e6).round() / 1e6)
 }
 
-fn health_name(h: Health) -> &'static str {
+pub(crate) fn health_name(h: Health) -> &'static str {
     match h {
         Health::Ok => "ok",
         Health::Looping => "looping",
@@ -155,7 +155,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-fn total(w: &World) -> Tokens {
+pub(crate) fn total(w: &World) -> Tokens {
     let mut t = Tokens::default();
     for a in w.agents.values() {
         t.add(&a.tokens);
@@ -163,11 +163,11 @@ fn total(w: &World) -> Tokens {
     t
 }
 
-fn errors(w: &World) -> u64 {
+pub(crate) fn errors(w: &World) -> u64 {
     w.agents.values().map(|a| u64::from(a.errors)).sum()
 }
 
-fn name_max(a: &Agent, max: usize) -> String {
+pub(crate) fn name_max(a: &Agent, max: usize) -> String {
     let n = if a.label.is_empty() {
         &a.agent_type
     } else {
@@ -181,7 +181,7 @@ fn name(a: &Agent) -> String {
 }
 
 /// Tool names by use, most used first; ties by name so output is stable.
-fn tools(w: &World) -> Vec<(&str, u64)> {
+pub(crate) fn tools(w: &World) -> Vec<(&str, u64)> {
     let mut v: Vec<_> = w
         .tool_counts
         .iter()
@@ -533,6 +533,29 @@ fn tokens_json(t: &Tokens, shown: u64) -> Value {
     })
 }
 
+/// One agent's audit trail as `report --json --audit` writes it: calls per
+/// kind, the entries kept (kind, target, count, time of the latest call) and
+/// how many were not kept. `neonhive export --audit` embeds the same object.
+pub(crate) fn audit_json(a: &Agent) -> Value {
+    let entries: Vec<Value> = Access::LISTED
+        .into_iter()
+        .flat_map(|access| a.audit.of(access))
+        .map(|e| {
+            json!({
+                "kind": e.access.name(),
+                "target": e.target,
+                "count": e.count,
+                "last_ms": e.last_ts,
+            })
+        })
+        .collect();
+    json!({
+        "calls": calls_json(|access| a.audit.calls(access)),
+        "entries": entries,
+        "dropped": a.audit.dropped,
+    })
+}
+
 /// The report as JSON, without the audit trail. See [`json_with`].
 pub fn json(w: &World) -> String {
     json_with(w, false)
@@ -562,23 +585,7 @@ pub fn json_with(w: &World, audit: bool) -> String {
                 "errors": a.errors,
             });
             if audit {
-                let entries: Vec<Value> = Access::LISTED
-                    .into_iter()
-                    .flat_map(|access| a.audit.of(access))
-                    .map(|e| {
-                        json!({
-                            "kind": e.access.name(),
-                            "target": e.target,
-                            "count": e.count,
-                            "last_ms": e.last_ts,
-                        })
-                    })
-                    .collect();
-                agent["audit"] = json!({
-                    "calls": calls_json(|access| a.audit.calls(access)),
-                    "entries": entries,
-                    "dropped": a.audit.dropped,
-                });
+                agent["audit"] = audit_json(a);
             }
             agent
         })

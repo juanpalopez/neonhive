@@ -8,6 +8,7 @@ mod event;
 mod fx;
 mod gantt;
 mod health;
+mod html;
 mod picker;
 mod pricing;
 mod report;
@@ -113,6 +114,26 @@ enum Command {
         #[arg(long)]
         audit: bool,
     },
+    /// Write a session to one self-contained HTML file to open in a browser:
+    /// totals, a chart of when each agent ran, the events and a panel per
+    /// agent. No prompts; the page loads nothing from the network.
+    Export {
+        /// Session transcript (.jsonl, or a Codex .jsonl.zst). Defaults to the most
+        /// recent session.
+        session: Option<PathBuf>,
+        /// The HTML file to write (must end in .html or .htm).
+        #[arg(long, value_name = "FILE")]
+        html: PathBuf,
+        /// Add the audit trail as `report --audit` shows it: commands run,
+        /// paths read and written, URLs fetched and web searches. Read it
+        /// before sharing the file.
+        #[arg(long)]
+        audit: bool,
+        /// Export the first 90 seconds of the synthetic demo instead of a
+        /// session.
+        #[arg(long, conflicts_with = "session")]
+        demo: bool,
+    },
     /// Print two sessions side by side as Markdown or JSON, with the difference
     /// (B minus A) in agents, tokens, estimated cost, duration, tool calls and
     /// error rate. For the same task run with two prompts or two models.
@@ -191,6 +212,15 @@ fn main() -> anyhow::Result<()> {
     {
         return report(session.as_deref(), *json, *audit);
     }
+    if let Some(Command::Export {
+        session,
+        html,
+        audit,
+        demo,
+    }) = &args.command
+    {
+        return export(session.as_deref(), *demo, html, *audit);
+    }
     if let Some(Command::Compare { a, b, json }) = &args.command {
         return print(compare_text(a, b, *json, &all_sessions())?);
     }
@@ -263,6 +293,25 @@ const REPORT_SCAN: usize = 20;
 
 /// Prints a session report to stdout. No UI, no animation.
 fn report(session: Option<&Path>, json: bool, audit: bool) -> anyhow::Result<()> {
+    let (title, events) = load_session(session, "report")?;
+    let mut world = state::World::new(&title);
+    report::load(&mut world, &events);
+    let text = match (json, audit) {
+        (true, false) => report::json(&world),
+        (true, true) => report::json_with(&world, true),
+        (false, false) => report::markdown(&world),
+        (false, true) => report::markdown_with(&world, true),
+    };
+    print(text)
+}
+
+/// The title and events of the session `report` and `export` work on: the
+/// file named, or the newest session with events. `command` names the
+/// subcommand in the error that suggests passing a file.
+fn load_session(
+    session: Option<&Path>,
+    command: &str,
+) -> anyhow::Result<(String, Vec<event::Event>)> {
     let sessions = all_sessions();
     // A one-shot read: the file is taken as complete, last line included.
     let read = |p: &Path| source(p).poll_to_end();
@@ -286,22 +335,124 @@ fn report(session: Option<&Path>, json: bool, audit: bool) -> anyhow::Result<()>
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "none of the {} most recent sessions has any events yet; \
-                         pass a session file: neonhive report PATH",
+                         pass a session file: neonhive {command} PATH",
                         sessions.len().min(REPORT_SCAN)
                     )
                 })?
         }
     };
-    let title = report_title(&path, info);
-    let mut world = state::World::new(&title);
-    report::load(&mut world, &events);
-    let text = match (json, audit) {
-        (true, false) => report::json(&world),
-        (true, true) => report::json_with(&world, true),
-        (false, false) => report::markdown(&world),
-        (false, true) => report::markdown_with(&world, true),
+    Ok((report_title(&path, info), events))
+}
+
+/// How much of the demo `export --demo` writes.
+const EXPORT_DEMO_SECS: u32 = 90;
+
+/// Writes a session to one HTML file (`neonhive export --html FILE`).
+fn export(session: Option<&Path>, demo: bool, html: &Path, audit: bool) -> anyhow::Result<()> {
+    check_export_path(html)?;
+    let (title, events) = if demo {
+        (
+            "demo // synthetic agent swarm".to_string(),
+            demo::fixed(7, EXPORT_DEMO_SECS),
+        )
+    } else {
+        load_session(session, "export --html FILE")?
     };
-    print(text)
+    let bytes = write_export(html, &title, &events, audit)?;
+    eprintln!(
+        "wrote {} ({bytes} bytes). Open it in a browser; it loads nothing from the network.",
+        html.display()
+    );
+    if audit && !demo {
+        eprintln!(
+            "It includes the audit trail (commands, paths, URLs), which can hold \
+             secrets or private paths: read it before you share the file."
+        );
+    } else if !demo {
+        eprintln!(
+            "It holds agent names, tool names, times, tokens and costs, never prompts \
+             or output; names can still mention files or tasks, so look before you share it."
+        );
+    }
+    Ok(())
+}
+
+/// Folds `events` into a world titled `title` the way `report` does and
+/// writes its page to `html`, after [`check_export_path`]. Returns the
+/// number of bytes written.
+fn write_export(
+    html: &Path,
+    title: &str,
+    events: &[event::Event],
+    audit: bool,
+) -> anyhow::Result<usize> {
+    check_export_path(html)?;
+    let mut world = state::World::new(title);
+    report::load(&mut world, events);
+    let page = html::render(&world, events, audit);
+    replace_file(html, page.as_bytes())
+        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", html.display()))?;
+    Ok(page.len())
+}
+
+/// Writes `bytes` to `path` without ever truncating an existing file in
+/// place: they go to a new temporary file in the same directory, which is
+/// then renamed over `path`. A rename replaces a symlink itself and never
+/// follows it, so even a link that appears after [`check_export_path`] cannot
+/// send the write to another file. The temporary file is removed on error.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // `create_new` fails on any existing entry, a symlink included.
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.flush()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Refuses an output path that could be a session transcript: the name must
+/// end in `.html` or `.htm`, it must not be a symlink (whatever it points
+/// to, or does not point to yet), and an existing file there must not be one
+/// that an adapter reads events from. Writing a session file is never
+/// allowed (see SECURITY.md).
+fn check_export_path(path: &Path) -> anyhow::Result<()> {
+    let html = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+    anyhow::ensure!(
+        html,
+        "the output file must end in .html or .htm: {}",
+        path.display()
+    );
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        anyhow::ensure!(
+            !meta.file_type().is_symlink(),
+            "{} is a symlink; refusing to write through it",
+            path.display()
+        );
+        anyhow::ensure!(!meta.is_dir(), "{} is a directory", path.display());
+        anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    }
+    if path.is_file() {
+        anyhow::ensure!(
+            source(path).poll_to_end().is_empty(),
+            "{} looks like a session transcript; refusing to write over it",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Writes a report to stdout, ending in a newline.
@@ -1114,6 +1265,136 @@ mod tests {
         assert!(check_args(&args(&["--demo", "--from", "1", "--to", "9", "--svg", "x"])).is_ok());
         assert!(check_args(&args(&["--demo", "--snapshot", "1"])).is_ok());
         assert!(check_args(&args(&["--demo"])).is_ok());
+    }
+
+    #[test]
+    fn export_never_writes_over_a_session_file() {
+        let dir = Scratch::new("export");
+        let line = r#"{"type":"user","timestamp":"2026-01-01T10:00:00.000Z","message":{"role":"user","content":"hi"}}"#;
+        let session = dir.file("s.jsonl", &[line.to_string()]);
+        let before = std::fs::read(&session).unwrap();
+        let events = source(&session).poll_to_end();
+        assert!(!events.is_empty());
+        // Not an HTML name: a transcript, a compressed one, its meta file.
+        for name in [
+            "s.jsonl",
+            "r.jsonl.zst",
+            "a.meta.json",
+            "page",
+            "x.html.jsonl",
+        ] {
+            let path = dir.0.join(name);
+            let e = write_export(&path, "t", &events, false).unwrap_err();
+            assert!(e.to_string().contains(".html or .htm"), "{e}");
+        }
+        // A transcript that is named like a page, also through `export`.
+        let disguised = dir.file("t.html", &[line.to_string()]);
+        let e = write_export(&disguised, "t", &events, false).unwrap_err();
+        assert!(e.to_string().contains("session transcript"), "{e}");
+        let e = export(None, true, &disguised, false).unwrap_err();
+        assert!(e.to_string().contains("session transcript"), "{e}");
+        assert_eq!(std::fs::read(&disguised).unwrap(), before);
+        assert_eq!(std::fs::read(&session).unwrap(), before);
+        // A directory.
+        let sub = dir.0.join("d.html");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(export(None, true, &sub, false).is_err());
+        // A real page is written, and written again over itself.
+        let out = dir.0.join("Out.HTML");
+        write_export(&out, "t", &events, false).unwrap();
+        write_export(&out, "t", &events, true).unwrap();
+        let page = std::fs::read_to_string(&out).unwrap();
+        assert!(page.starts_with("<!DOCTYPE html>") && !page.contains("\"hi\""));
+        assert_eq!(std::fs::read(&session).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_refuses_symlinks_and_replaces_pages_by_rename() {
+        use std::os::unix::fs::symlink;
+        let dir = Scratch::new("export-link");
+        let events = demo::fixed(7, 10);
+        // A bookkeeping file that no adapter reads events from: the old
+        // check would have let a write through a link reach it.
+        let target = dir.file("p.meta.json", &["{\"agentType\":\"x\"}".to_string()]);
+        let before = std::fs::read(&target).unwrap();
+        let link = dir.0.join("meta.html");
+        symlink(&target, &link).unwrap();
+        for audit in [false, true] {
+            let e = write_export(&link, "t", &events, audit).unwrap_err();
+            assert!(e.to_string().contains("symlink"), "{e}");
+            let e = export(None, true, &link, audit).unwrap_err();
+            assert!(e.to_string().contains("symlink"), "{e}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // A link to a directory, and a link that points at nothing yet.
+        let to_dir = dir.0.join("dirlink.html");
+        symlink(&dir.0, &to_dir).unwrap();
+        assert!(write_export(&to_dir, "t", &events, false).is_err());
+        let ghost = dir.0.join("ghost.jsonl");
+        let dangling = dir.0.join("dangling.html");
+        symlink(&ghost, &dangling).unwrap();
+        let e = write_export(&dangling, "t", &events, false).unwrap_err();
+        assert!(e.to_string().contains("symlink"), "{e}");
+        assert!(!ghost.exists(), "the link target was created");
+        // An existing page is replaced, as a new file, with no temporary
+        // file left behind.
+        let out = dir.file("old.html", &["<p>old</p>".to_string()]);
+        write_export(&out, "t", &events, false).unwrap();
+        let page = std::fs::read_to_string(&out).unwrap();
+        assert!(page.starts_with("<!DOCTYPE html>"), "{page}");
+        let mut names: Vec<String> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
+        // A failed write leaves no temporary file either.
+        let missing = dir.0.join("no-such-dir").join("x.html");
+        assert!(write_export(&missing, "t", &events, false).is_err());
+        assert!(!dir.0.join("no-such-dir").exists());
+    }
+
+    #[test]
+    fn replace_file_cleans_up_when_the_rename_fails() {
+        let dir = Scratch::new("export-rename");
+        // A non-empty directory cannot be renamed over, so the rename fails
+        // after the temporary file was written.
+        let target = dir.0.join("t.html");
+        std::fs::create_dir_all(target.join("inner")).unwrap();
+        assert!(replace_file(&target, b"x").is_err());
+        let left: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("t.html")]);
+    }
+
+    #[test]
+    fn export_of_the_demo_is_the_same_every_run() {
+        let dir = Scratch::new("export-demo");
+        let (a, b) = (dir.0.join("a.html"), dir.0.join("b.html"));
+        export(None, true, &a, true).unwrap();
+        export(None, true, &b, true).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+        let cli = args(&["export", "--demo", "--html", "x.html", "--audit"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Export {
+                demo: true,
+                audit: true,
+                ..
+            })
+        ));
+        let both = [
+            "neonhive", "export", "s.jsonl", "--demo", "--html", "x.html",
+        ];
+        assert!(Args::try_parse_from(both).is_err());
+        assert!(Args::try_parse_from(["neonhive", "export", "s.jsonl"]).is_err());
     }
 
     /// A scratch directory of synthetic session files, removed on drop.

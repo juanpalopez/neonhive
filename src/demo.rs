@@ -93,7 +93,11 @@ pub struct DemoSource {
 
 impl DemoSource {
     pub fn new(seed: u32) -> Self {
-        let now = now_ms();
+        Self::starting_at(seed, now_ms())
+    }
+
+    /// The script starting at `now` (Unix ms) instead of the wall clock.
+    fn starting_at(seed: u32, now: i64) -> Self {
         Self {
             seed,
             step: 0,
@@ -232,6 +236,19 @@ impl DemoSource {
             }
         }
     }
+}
+
+/// When [`fixed`] starts the script: 2026-01-01 09:00 UTC.
+const FIXED_START_MS: i64 = 1_767_258_000_000;
+
+/// The first `secs` seconds of the script with seed `seed`, from a fixed
+/// start time instead of the wall clock, so that an export of the demo
+/// (`neonhive export --demo`) gives the same bytes every run.
+pub fn fixed(seed: u32, secs: u32) -> Vec<Event> {
+    let mut source = DemoSource::starting_at(seed, FIXED_START_MS);
+    (0..secs.saturating_mul(4))
+        .flat_map(|_| source.poll())
+        .collect()
 }
 
 impl Source for DemoSource {

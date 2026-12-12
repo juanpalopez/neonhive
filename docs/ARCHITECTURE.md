@@ -7,8 +7,9 @@ today, plus the synthetic demo), so the rest is the same for every tool.
 ```
 transcript files ──▶ Source ──▶ Event ──▶ World ──▶ App ──▶ ui
                      claude.rs  event.rs  state.rs  app.rs  ui.rs
-                     codex.rs
-                     demo.rs
+                     codex.rs                │
+                     demo.rs                 ├──▶ report.rs  (Markdown, JSON)
+                                             └──▶ html.rs    (one HTML page)
 ```
 
 ## Events (`src/event.rs`)
@@ -271,6 +272,26 @@ scale. `src/ui/gantt.rs`, a submodule of `ui`, draws it into the graph panel's a
 into runs of same-styled text and writes each run once for every unbroken stretch
 of frames it appears in, as a group with a CSS animation that shows it for that
 stretch of the loop.
+
+## HTML export (`src/html.rs`)
+
+`neonhive export --html` leaves `App` and `ui` out: it reads a session the way
+`report` does (same session resolution, `report::load`), and `html::render` turns
+the `World` and its events into one page. Rust computes everything the page
+shows and embeds it as one JSON object: totals and cost from the `report`
+helpers, rows and run intervals from `gantt` (`rows`, `runs`, `quiet`), health
+flags and reasons from `World`, and a short label per event built from its kind,
+agent and tool name only (`html::label` says, per kind, what is left out). With
+`--audit` each agent carries `report::audit_json`, the object `report --json
+--audit` writes. `src/html/viewer.js` only lays the JSON out; it builds the page
+with DOM calls and `textContent`. The JSON is escaped (`<`, `>`, `&`, `/`, U+2028,
+U+2029) so it cannot end its script element, and a Content-Security-Policy in the
+template blocks every request. Events and parents name an agent by its position in the agent list, not by its
+id, so no lookup in the page is keyed by data. Whether the event list counts an
+agent as finished follows `state::resumes`, the rule `World` resumes by. Times
+are offsets from the session start, and the
+demo export runs the script from a fixed start (`demo::fixed`), so the same
+events give the same bytes.
 
 ## Adding an adapter for another agent tool
 
